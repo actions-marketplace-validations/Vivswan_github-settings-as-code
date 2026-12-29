@@ -1,7 +1,8 @@
 /**
  * The fixture harness behind the release pipeline tests: a bare origin plus clones playing the CI checkouts, a git
  * shim first on PATH that refuses a push outside the fixture area and plays scripted remotes (rivals, refusals,
- * a landing between a read and the write it informs), and the helpers the test files share.
+ * a landing between a read and the write it informs), origin's hooks for what lands inside a push, and the helpers
+ * the test files share.
  */
 
 import { afterAll, beforeAll, expect } from "bun:test";
@@ -16,7 +17,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 export function git(cwd: string, ...args: string[]): string {
@@ -25,12 +26,16 @@ export function git(cwd: string, ...args: string[]): string {
 
 /** Resolved to its physical path: the shim compares against `pwd -P`. */
 const FIXTURE_AREA = realpathSync(tmpdir());
+
+/** The prefix of every fixture root's directory name, which the guard keys on. */
 const FIXTURE_PREFIX = "release-pipeline-";
+
+/** The variable the git shim reads its push plans directory from. */
 const PLANS_ENV = "RELEASE_PIPELINE_PUSH_PLANS";
 
+/** Every fixture root created, removed after the file's tests. */
 const roots: string[] = [];
 
-/** The shim's refusal, as it prints it. */
 export function guardRefusal(cwd: string): string {
   return `release-pipeline fixture guard: refusing git push from ${cwd}, which is not inside ${FIXTURE_AREA}/${FIXTURE_PREFIX}*/`;
 }
@@ -42,8 +47,21 @@ let realPath: string | undefined;
 /** The real git, which the shim execs. */
 let realGit = "";
 
-/** The per-file hooks: the shim goes first on PATH before the file's tests and comes off after them, and the
- * fixture roots the file created are removed; a test file calls this once at module scope. */
+/** The caller's GIT_* variables, out of the environment while a file's tests run; undefined until they were. */
+let callerGit: Record<string, string> | undefined;
+
+/** What stands in for them: no global and no system config, so a git the suite runs reads its own repository's config alone. Identity stays in each clone's config, which GIT_AUTHOR_* and GIT_COMMITTER_* would outrank. */
+const SEALED_GIT = { GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_SYSTEM: devNull };
+
+/** Every GIT_* variable the environment holds now. */
+const gitVariables = (): [string, string][] =>
+  Object.entries(process.env).filter(
+    (entry): entry is [string, string] => entry[0].startsWith("GIT_") && entry[1] !== undefined,
+  );
+
+/** The per-file hooks: before the file's tests the shim goes first on PATH and the caller's GIT_* variables leave
+ * the environment, after them both are put back, and the fixture roots the file created are removed; a test file
+ * calls this once at module scope. */
 export function installReleasePipelineFixture(): void {
   afterAll(() => {
     for (const root of roots.splice(0)) {
@@ -73,7 +91,7 @@ export function installReleasePipelineFixture(): void {
       'here="$(pwd -P)"',
       'case "$here/" in',
       `  "${FIXTURE_AREA}"/${FIXTURE_PREFIX}*/*) ;;`,
-      `  *) echo "release-pipeline fixture guard: refusing git push from $here, which is not inside ${FIXTURE_AREA}/${FIXTURE_PREFIX}*/" >&2; exit 1 ;;`,
+      `  *) echo "${guardRefusal("$here")}" >&2; exit 1 ;;`,
       "esac",
       'if [ -n "$plans" ]; then',
       `  printf '%s\\n' "$*" >> "$plans/pushes.log"`,
@@ -94,9 +112,22 @@ export function installReleasePipelineFixture(): void {
     writeFileSync(join(shimDir, "git"), script, { mode: 0o755 });
     realPath = process.env.PATH ?? "";
     process.env.PATH = `${shimDir}:${realPath}`;
+    // The fixture's git calls and the pipeline's both inherit this environment: a GIT_DIR or GIT_CONFIG left in it
+    // (git exports GIT_DIR to a hook) would send them into the repository the tests were launched from.
+    callerGit = Object.fromEntries(gitVariables());
+    for (const name of Object.keys(callerGit)) {
+      delete process.env[name];
+    }
+    Object.assign(process.env, SEALED_GIT);
   });
   // Undo only what beforeAll got to, so a setup failure surfaces as itself.
   afterAll(() => {
+    if (callerGit !== undefined) {
+      for (const [name] of gitVariables()) {
+        delete process.env[name];
+      }
+      Object.assign(process.env, callerGit);
+    }
     if (realPath !== undefined) {
       process.env.PATH = realPath;
     }
@@ -106,13 +137,24 @@ export function installReleasePipelineFixture(): void {
   });
 }
 
-/** A fixture repository does nothing between the commands a test runs in it. Since git 2.54 every push and fetch
+type Setting = [key: string, value: string];
+
+/** The setting disableBackgroundMaintenance writes. */
+const NO_MAINTENANCE: Setting = ["maintenance.auto", "false"];
+
+/**
+ * A fixture repository does nothing between the commands a test runs in it. Since git 2.54 every push and fetch
  * spawns a detached `git maintenance run --auto` whose geometric repack packs and deletes the loose objects as soon
  * as two of them share the objects/17 shard; a plain-path clone copying the origin's loose objects at that moment
- * dies with "failed to copy file ... No such file or directory". Origins take pushes and clones fetch, so all get it. */
+ * dies with "failed to copy file ... No such file or directory". Origins take pushes and clones fetch, so all get it.
+ */
 function disableBackgroundMaintenance(dir: string): void {
-  git(dir, "config", "maintenance.auto", "false");
+  git(dir, "config", ...NO_MAINTENANCE);
 }
+
+/** `git clone -c` arguments: each setting is in the new repository's config before it fetches or checks out. */
+const configured = (settings: Setting[]): string[] =>
+  settings.flatMap(([key, value]) => ["-c", `${key}=${value}`]);
 
 /** Hermetic clone: the developer's global gitconfig (identity, signing, hooks) must not leak into the fixtures. */
 export function clone(
@@ -122,13 +164,21 @@ export function clone(
   options: { tags: boolean } = { tags: true },
 ): string {
   const dir = join(root, name);
-  execFileSync("git", ["clone", "--quiet", ...(options.tags ? [] : ["--no-tags"]), originDir, dir]);
-  disableBackgroundMaintenance(dir);
-  git(dir, "config", "user.name", "fixture");
-  git(dir, "config", "user.email", "fixture@example.invalid");
-  git(dir, "config", "commit.gpgsign", "false");
-  git(dir, "config", "tag.gpgSign", "false");
-  git(dir, "config", "core.hooksPath", join(root, "no-hooks"));
+  execFileSync("git", [
+    "clone",
+    "--quiet",
+    ...(options.tags ? [] : ["--no-tags"]),
+    ...configured([
+      NO_MAINTENANCE,
+      ["user.name", "fixture"],
+      ["user.email", "fixture@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgSign", "false"],
+      ["core.hooksPath", join(root, "no-hooks")],
+    ]),
+    originDir,
+    dir,
+  ]);
   return dir;
 }
 
@@ -168,13 +218,16 @@ export function manifestJson(
 ): string {
   return `${JSON.stringify({ name: "@scope/pkg", version, files: ["lib/pkg/"], scripts }, null, 2)}\n`;
 }
-/** The six scripts pacote reads before it prepares a git dependency, spelled here so a name dropped from the
- * pipeline's list would stay in a packaged manifest and fail the manifest assertion. */
+
+/** The six scripts pacote reads before it prepares a git dependency, spelled here so a name dropped from the pipeline's list would stay in a packaged manifest and fail the manifest assertion. */
 const PREPARATION_SCRIPTS = ["prepare", "prepack", "build", "preinstall", "install", "postinstall"];
+
+/** A fixture manifest's scripts: the preparation six, and one the strip must keep. */
 const FIXTURE_SCRIPTS = {
   ...Object.fromEntries(PREPARATION_SCRIPTS.map((name) => [name, `echo ${name}`])),
   test: "bun test",
 };
+
 /** FIXTURE_SCRIPTS after the pipeline's strip: the preparation scripts gone, the rest kept. */
 const STRIPPED_SCRIPTS = { test: "bun test" };
 
@@ -198,7 +251,8 @@ function treePaths(cwd: string, sha: string): string[] {
 const PACKAGED_DIFF =
   "lib/index.js\nlib/pkg/index.d.ts\nlib/pkg/index.js\nlib/settings.schema.json\npackage.json";
 
-export const CHANGELOG_21 = `# Changelog
+/** The changelog release-please writes for a 2.1.0 release. */
+const CHANGELOG_21 = `# Changelog
 
 ## [2.1.0](https://example.invalid/compare/v2.0.0...v2.1.0) (2026-08-14)
 
@@ -269,9 +323,14 @@ export function expectPackage(
   expect(identityOf(fx.origin, packaged)).toBe(BOT_IDENTITY);
 }
 
+/** The marker: release-please's own tag for a release, as its cut creates it on the merge commit before the hook runs. */
+export function pushMarker(cwd: string, version: string, sha: string): void {
+  git(cwd, "push", "--quiet", "origin", `${sha}:refs/tags/source-v${version}`);
+}
+
 /**
- * origin/main at the 2.0.0 release (seed) plus the squash-merged 2.1.0 release PR, with the bundle freshly "built" in the work clone: the state the
- * packaging job sees.
+ * origin/main at the 2.0.0 release (seed) plus the squash-merged 2.1.0 release PR under its marker, with the bundle freshly "built" in the
+ * work clone: the state the packaging job sees.
  */
 export function seedFixture(): Fixture {
   const root = mkdtempSync(join(tmpdir(), FIXTURE_PREFIX));
@@ -286,14 +345,7 @@ export function seedFixture(): Fixture {
   write(
     work,
     "release-please-config.json",
-    `${JSON.stringify(
-      {
-        "last-release-sha": "0000000000000000000000000000000000000000",
-        packages: { ".": { "release-type": "simple", draft: true } },
-      },
-      null,
-      2,
-    )}\n`,
+    `${JSON.stringify({ packages: { ".": { "release-type": "simple", draft: true } } }, null, 2)}\n`,
   );
   write(work, "CHANGELOG.md", CHANGELOG_21.replace(/## \[2\.1\.0\][\s\S]*?\n\n## /, "## "));
   // A workflow file rides along in every packaged commit: its parent is the source, so no diff GitHub judges shows a workflow change.
@@ -307,6 +359,7 @@ export function seedFixture(): Fixture {
   write(work, "package.json", manifestJson("2.1.0"));
   const mergeSha = commitAll(work, "chore(main): release 2.1.0 (#42)");
   git(work, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+  pushMarker(work, "2.1.0", mergeSha);
   writeBuild(work, "packaged-bundle-bytes-1\n");
   return { root, origin, work, seedSha, mergeSha };
 }
@@ -335,17 +388,21 @@ export function pushGreenCommit(
 /** Where a main commit sits on origin's main: its first-parent count, the position its build tag carries. */
 export const positionOf = (fx: Fixture, sha: string): number =>
   Number(git(fx.origin, "rev-list", "--count", "--first-parent", sha));
+
 /** The build tag the pipeline names for a main commit. */
 export const buildTagOf = (fx: Fixture, sha: string): string =>
   `refs/tags/build/${positionOf(fx, sha)}.${sha.slice(0, 7)}`;
+
 /** Every build tag origin holds, in ref order. */
 export const buildTags = (fx: Fixture): string[] =>
   git(fx.origin, "for-each-ref", "--format=%(refname)", "refs/tags/build/")
     .split("\n")
     .filter(Boolean);
+
 /** The packaged commit a main commit's build tag names on origin. */
 export const packagedOf = (fx: Fixture, sha: string): string =>
   git(fx.origin, "rev-parse", `${buildTagOf(fx, sha)}^{}`);
+
 /** Whether origin still holds a commit object: a pruned tag's commit stays until origin collects it, one a
  * release tag or latest names stays for good. */
 export function originHolds(fx: Fixture, sha: string): boolean {
@@ -360,26 +417,44 @@ export function originHolds(fx: Fixture, sha: string): boolean {
 /** A depth-1 clone of origin's main: what a shallow checkout gives the pipeline. */
 export function shallowClone(fx: Fixture, name: string): string {
   const dir = join(fx.root, name);
-  execFileSync("git", ["clone", "--quiet", "--depth", "1", `file://${fx.origin}`, dir]);
-  disableBackgroundMaintenance(dir);
+  execFileSync("git", [
+    "clone",
+    "--quiet",
+    "--depth",
+    "1",
+    ...configured([NO_MAINTENANCE]),
+    `file://${fx.origin}`,
+    dir,
+  ]);
   return dir;
 }
 
 /** Author and committer of a commit, as the pipeline must stamp its own. */
 export const identityOf = (cwd: string, sha: string): string =>
   git(cwd, "log", "-1", "--format=%an <%ae> / %cn <%ce>", sha);
+
+/** The bot the pipeline commits as. */
 const BOT = "settings-as-code-release <settings-as-code-release@users.noreply.github.com>";
+
+/** That bot as author and committer. */
 export const BOT_IDENTITY = `${BOT} / ${BOT}`;
-/** The identity a clone's own config carries after the pipeline ran in it: clone() set it, and it must stay
- * (a repo config the pipeline wrote would outlive the run and stamp every later commit from that checkout). */
+
+/** The identity a clone's own config carries after the pipeline ran in it: clone() set it, and it must stay (a repo config the pipeline wrote would outlive the run and stamp every later commit from that checkout). */
 export const localIdentity = (cwd: string): string =>
   `${git(cwd, "config", "--local", "--get", "user.name")} <${git(cwd, "config", "--local", "--get", "user.email")}>`;
+
+/** The identity clone() sets. */
 export const FIXTURE_IDENTITY = "fixture <fixture@example.invalid>";
+
 /** A commit's parents as its object records them, whatever ref or shallow state the reading clone is in. */
 export const parentsOf = (cwd: string, sha: string): string[] =>
   [...git(cwd, "cat-file", "-p", sha).matchAll(/^parent ([0-9a-f]{40})$/gm)].map((m) => m[1] ?? "");
+
+/** The commit origin's latest tag names. */
 export const latestTag = (fx: Fixture): string =>
   git(fx.origin, "rev-parse", "refs/tags/latest^{}");
+
+/** `ref` as origin lists it, `<sha>\t<ref>`, or empty when origin lacks it. */
 export const remoteRef = (fx: Fixture, ref: string): string =>
   git(fx.work, "ls-remote", "origin", ref);
 
@@ -609,32 +684,51 @@ export function withPushPlans(
     .map((line) => line.split(" "));
 }
 
+/**
+ * What origin runs inside every later push, after the push read origin's refs and before origin writes any: the gap
+ * a push plan, which runs before the push starts, cannot reach. `pre-receive` plays a rival landing there, and
+ * `update` declines the ref in $1 by exiting non-zero.
+ *
+ * Origin's own hooksPath, so a developer's global one cannot answer instead.
+ */
+export function originHooks(fx: Fixture, hooks: { "pre-receive"?: string; update?: string }): void {
+  const dir = join(fx.root, "origin-hooks");
+  mkdirSync(dir);
+  for (const [name, script] of Object.entries(hooks)) {
+    writeFileSync(join(dir, name), `#!/bin/sh\n${script}`, { mode: 0o755 });
+  }
+  git(fx.origin, "config", "core.hooksPath", dir);
+}
+
+/** The moving pointer's ref. */
 export const LATEST = "refs/tags/latest";
-export const ANCHOR_PUSH = ["push", "origin", "HEAD:refs/heads/release-please--branches--main"];
-/** The pipeline's pushes as the shim logs them: a create-once push, a lease-guarded move, a batch of deletions. */
+
+/** A create-once push of `commit` to `ref`, as the shim logs it. */
 export const createOf = (commit: string, ref: string): string[] => [
   "push",
   "origin",
   `${commit}:${ref}`,
 ];
+
+/** A lease-guarded move of `ref` from `observed` to `commit`, as the shim logs it. */
 export const moveOf = (ref: string, observed: string, commit: string): string[] => [
   "push",
   `--force-with-lease=${ref}:${observed}`,
   "origin",
   `${commit}:${ref}`,
 ];
+
+/** A batch deletion of `refs`, as the shim logs it. */
 export const deleteOf = (...refs: string[]): string[] => [
   "push",
   "origin",
   ...refs.map((ref) => `:${ref}`),
 ];
+
 /** The commit a logged create push carried (its objects exist in the pushing clone). */
 export const createdSha = (push: string[]): string => (push[2] ?? "").split(":")[0] ?? "";
 
-/** Remotes a file:// origin cannot play, as git words them, replayed with the ref UNMOVED on origin, so none is a
- * lost compare-and-set: a pointer or anchor push throws on the first, a tag create tries again while the ref reads
- * absent and throws after the last. The pipeline judges origin's ref, never git's words; the stale-info wording is
- * the proof. A ruleset's refusal (GH013) takes the token's path and is not replayed. */
+/** Refusals a file:// origin cannot play, in git's words, each replayed with the ref UNMOVED on origin, so the pipeline must judge origin's ref and not git's words; a ruleset refusal (GH013) takes the token's path and is not replayed. */
 export const PERMANENT: [string, string][] = [
   [
     "a token without write access",
@@ -646,28 +740,3 @@ export const PERMANENT: [string, string][] = [
       "error: failed to push some refs to 'https://github.com/o/r.git'\n",
   ],
 ];
-
-/** Run the script's subcommand under this bun as the workflow does: stdout, stderr, and status as they were.
- * Asynchronous, so a registry served from the test process can answer the child. */
-export async function subcommand(
-  cwd: string,
-  env: Record<string, string | undefined>,
-  ...args: string[]
-): Promise<{ stdout: string; stderr: string; status: number }> {
-  const script = join(import.meta.dir, "..", "..", ".github", "scripts", "release-pipeline.ts");
-  const child = Bun.spawn([process.execPath, script, ...args], {
-    cwd,
-    env: Object.fromEntries(
-      Object.entries({ ...process.env, ...env }).filter(([, v]) => v !== undefined),
-    ) as Record<string, string>,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, status] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  return { stdout, stderr, status };
-}

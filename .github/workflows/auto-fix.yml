@@ -1,230 +1,39 @@
-# The commit-back fixes a same-repo PR can need, pushed to its branch; an already-clean tree gets no commit. A PR
-# with unrelated type errors fails the build job by design: the graduation script refuses to half-fix a red build.
-#   README, action.yml, docs/ regions           -> build:docs, build:action-docs, build:inputs-table (action-docs renders
-#                                                   the inputs table from action.yml)
-#   src/upstream-gaps/                           -> graduate-upstream-gaps.ts retires the gap files @octokit/types caught up with;
-#                                                   gen-gaps-index.ts re-renders index.ts
-#   lib/                                         -> never: main carries no bundle, library, or schema
+# This file is managed by Vivswan/repo-platform.
+# Local edits are replaced on the next sync.
 #
-# Regenerating the generated files executes PR-controlled code, so the fix is computed in an unprivileged job and crosses to
-# the push job as a git patch over the fix-owned paths only; applying a patch executes nothing, and the push job
-# re-checks the applied paths before committing.
-#   --ignore-scripts on the build job's install  -> lefthook and dependency lifecycle scripts never run
-#   no install at all on the push job            -> no git hooks exist where the write token is
+# Fixes a same-repository pull request's branch: the fix-lint label, or a push the registration's autofix.push names,
+# runs this repository's hook (.github/actions/autofix) and pushes what it changed as one commit.
 #
-# Dependabot-triggered runs read the Dependabot secrets store, not the Actions one, so REPO_PLATFORM_TOKEN goes in
-# both. A push made with github.token starts no workflows.
-#   no token, install succeeds   -> the fix lands but CI does not re-run; the job posts a PR comment and a warning (close/reopen the PR)
-#   no token, Dependabot bun PR  -> a bun.lock the Bun updater left stale fails the frozen install here; a close/reopen
-#                                   re-runs it against the same stale lockfile; only a push made with a real token brings a fresh one
+# What a fix may touch is the `autofix` block of .repo-platform.yml on the default branch; the hook holds the commands.
 
 name: Auto Fix
 
+# A fork's pull request runs nothing, and a label given to it stays on: a fork's run holds a read-only token by
+# default, and the pull_request_target lane that took the label off fails under GitHub's default Actions policy on a
+# public repository.
 on:
   pull_request:
-    paths:
-      - "src/**"
-      - "README.md"
-      - "action.yml"
-      - "docs/reference/undeclared-policy.md"
-      - "docs/reference/permissions.md"
-      - "docs/reference/sections.md"
-      - "docs/reference/inputs.md"
-      - "docs/reference/architecture.md"
-      - "architecture.yml"
-      - "docs/operate/check-mode.md"
-      - "docs/start/getting-started.md"
-      - ".github/scripts/gen-action-docs.ts"
-      - ".github/scripts/gen-inputs-table.ts"
-      - "docs/reference/coverage.md"
-      - "package.json"
-      - "bun.lock"
-      - "tsconfig.json"
-      - ".bun-version"
-      - ".github/scripts/graduate-upstream-gaps.ts"
-      - ".github/scripts/gen-gaps-index.ts"
-      - ".github/scripts/gen-docs.ts"
-      - ".github/scripts/arch-lint.ts"
-      - ".github/scripts/lib/**"
-      - ".github/scripts/coverage-data.ts"
-      - ".github/scripts/coverage-data.yml"
-      - ".github/scripts/endpoint-docs.ts"
-      - ".github/scripts/endpoint-docs.yml"
-      - "test/e2e/openapi/validate.ts"
+    types: [labeled, opened, synchronize, reopened]
 
-permissions:
-  contents: read
+permissions: {}
 
-# Only the newest run per PR proceeds; a superseded run's push would race the new head (its push job skips on the
-# head-moved guard anyway).
+# One lane per pull request and trigger: a newer push replaces the older push's fix, and adding the label again replaces
+# the older label's. Another label gets a lane of its own, and its `label-` prefix keeps a label named `push` out of the
+# push lane.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: >-
+    auto-fix-${{ github.event.pull_request.number }}-${{
+    github.event.action == 'labeled' && format('label-{0}', github.event.label.name) || 'push' }}
   cancel-in-progress: true
 
 jobs:
-  build:
-    # The push job's token cannot push to a fork's branch.
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      changed: ${{ steps.rebuild.outputs.changed }}
-      pruned: ${{ steps.rebuild.outputs.pruned }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.ref }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-      - name: Graduate upstream gaps octokit now ships
-        shell: bash
-        run: bun .github/scripts/graduate-upstream-gaps.ts
-      - name: Regenerate the gaps index, docs, and inputs table and stage the fix patch
-        id: rebuild
-        shell: bash
-        run: |
-          # One line per generator, in .github/scripts/generated.ts table order: the later generators import the
-          # gaps index through src/, and the inputs table reads action.yml, so each source renders first.
-          # test/scripts/auto-fix-allowlist.test.ts pins the list and the order.
-          bun run build:gaps-index
-          bun run build:docs
-          bun run build:action-docs
-          bun run build:inputs-table
-          # Anything the earlier steps left staged is not this workflow's fix: start from an empty index so the
-          # patch holds exactly the allowed paths.
-          git reset -q
-          git add -A -- README.md action.yml \
-            docs/reference/coverage.md docs/reference/undeclared-policy.md docs/reference/permissions.md \
-            docs/operate/check-mode.md docs/reference/sections.md docs/reference/inputs.md \
-            docs/reference/architecture.md docs/start/getting-started.md src/upstream-gaps/
-          git diff --cached --binary > "$RUNNER_TEMP/autofix.patch"
-          if [ ! -s "$RUNNER_TEMP/autofix.patch" ]; then
-            echo "docs and upstream gaps already fresh"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "pruned=false" >> "$GITHUB_OUTPUT"
-          else
-            git diff --cached --stat
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            # A patch touching a gap file means gap files graduated (the index alone is a regeneration); the push
-            # job picks the commit subject from this. --quiet exits 1 on a staged change there and, unlike piping
-            # --name-only into grep -q, cannot trip pipefail on an early-exiting reader.
-            if git diff --cached --quiet -- src/upstream-gaps/ ':(exclude)src/upstream-gaps/index.ts'; then
-              echo "pruned=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "pruned=true" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: steps.rebuild.outputs.changed == 'true'
-        with:
-          name: autofix-patch
-          path: ${{ runner.temp }}/autofix.patch
-          if-no-files-found: error
-
-  push:
-    needs: build
-    if: needs.build.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  # A same-repository pull request: the fix-lint label, or any push to it.
+  autofix:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'labeled' || github.event.label.name == 'fix-lint')
+    # The ceiling of the called jobs: the push job commits and comments, and every other job narrows itself.
     permissions:
       contents: write
-      pull-requests: write # the sticky no-retrigger comment below
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.ref }}
-          persist-credentials: false
-      # The patch lands OUTSIDE the checkout so nothing in the work tree can shadow or stage it.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: autofix-patch
-          path: ${{ runner.temp }}/autofix
-      - name: Commit and push the fix
-        id: push
-        env:
-          TOKEN: ${{ secrets.REPO_PLATFORM_TOKEN || github.token }}
-          CAN_RETRIGGER: ${{ secrets.REPO_PLATFORM_TOKEN != '' }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PRUNED: ${{ needs.build.outputs.pruned }}
-        shell: bash
-        run: |
-          # The branch can move between the build and this push (a Dependabot rebase): the patch belongs to
-          # HEAD_SHA only, and the newer head's own run owns the rebuild.
-          superseded() {
-            git fetch --quiet origin "$HEAD_REF"
-            [ "$(git rev-parse "origin/$HEAD_REF")" != "$HEAD_SHA" ]
-          }
-          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
-            echo "::notice::head moved since the build; skipping the stale fix push"
-            exit 0
-          fi
-          git apply --index --binary "$RUNNER_TEMP/autofix/autofix.patch"
-          # The patch was cut on a runner PR code ran on, so it is untrusted: nothing staged outside the fix-owned
-          # paths may be committed. --no-renames lists a staged rename as its delete and add halves, so a rename OUT
-          # of a protected path cannot hide behind an allowed destination.
-          while IFS= read -r -d '' path; do
-            case "$path" in
-              README.md | action.yml | \
-              docs/reference/coverage.md | docs/reference/undeclared-policy.md | docs/reference/permissions.md | \
-              docs/operate/check-mode.md | docs/reference/sections.md | docs/reference/inputs.md | \
-              docs/reference/architecture.md | docs/start/getting-started.md | src/upstream-gaps/*) ;;
-              *)
-                echo "::error::the fix patch staged '$path', outside the generated docs" \
-                  "(README.md, action.yml, docs/reference/coverage.md, docs/reference/undeclared-policy.md," \
-                  "docs/reference/permissions.md, docs/operate/check-mode.md, docs/reference/sections.md," \
-                  "docs/reference/inputs.md, docs/reference/architecture.md, docs/start/getting-started.md)," \
-                  "and src/upstream-gaps/; refusing to push"
-                exit 1
-                ;;
-            esac
-          done < <(git diff --cached --no-renames --name-only -z)
-          if git diff --cached --quiet; then
-            echo "the fix patch stages nothing against the head commit; nothing to push"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          subject="build: regenerate generated files"
-          if git diff --cached --quiet -- src/upstream-gaps/; then
-            subject="docs: regenerate generated docs"
-          fi
-          if [ "$PRUNED" = "true" ]; then
-            subject="fix: graduate upstream gaps octokit now ships"
-          fi
-          # [dependabot skip] keeps Dependabot rebasing and updating the PR over this commit; without it Dependabot
-          # stops touching a PR once someone else pushes to it.
-          git commit --no-verify -m "$subject" -m "[dependabot skip]"
-          # The lease pins the remote to the exact commit the fix was built from, so a concurrent push (even a
-          # force-reset to an ancestor) rejects this one instead of racing it.
-          if ! git push --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}" \
-              "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-              HEAD:"refs/heads/${HEAD_REF}"; then
-            if superseded; then
-              echo "::notice::head moved during the push; skipping the stale fix push"
-              exit 0
-            fi
-            exit 1
-          fi
-          if [ "$CAN_RETRIGGER" = "true" ]; then
-            exit 0
-          fi
-          # The fix landed via github.token, which starts no workflows, so the PR's checks will not re-run on the new
-          # head: surface that here and, in the step below, on the PR.
-          echo "notify=true" >> "$GITHUB_OUTPUT"
-          echo "::warning::auto-fix pushed without REPO_PLATFORM_TOKEN - checks will not re-run on the new head;" \
-            "close/reopen the PR or register the token"
-      # One sticky comment per PR (the header is its identity), updated in place on later pushes; a failed post fails
-      # this step, not the push.
-      - name: Tell the PR its checks will not re-run
-        if: steps.push.outputs.notify == 'true'
-        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
-        with:
-          header: auto-fix
-          message: >-
-            Pushed an auto-fix commit with the default workflow token, which
-            starts no workflows, so checks will not re-run on the new head.
-            Close and reopen this PR to re-run them, or register
-            `REPO_PLATFORM_TOKEN` (as an Actions secret, and as a Dependabot
-            secret for Dependabot PRs) so future fixes re-trigger CI
-            automatically.
+      pull-requests: write
+    uses: Vivswan/repo-platform/.github/workflows/fleet-autofix.yml@stable

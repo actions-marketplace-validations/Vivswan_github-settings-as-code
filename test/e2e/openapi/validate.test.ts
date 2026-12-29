@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { endpointMethod, endpointPath } from "../../../src/sections/contract/endpoints.js";
-import { allEndpoints } from "../../../src/sections/registry.js";
+import { allEndpoints, type TaggedEndpoint } from "../../../src/sections/registry.js";
 import type { LoggedRequest } from "../mock/contract.js";
 import { excludeUndocumented } from "./paths.js";
 import {
@@ -14,17 +14,43 @@ import {
   validateExchange,
 } from "./validate.js";
 
-function req(overrides: Partial<LoggedRequest>): LoggedRequest {
-  return { method: "GET", pathname: "/", query: "", status: 200, ...overrides };
+/** The descriptor slice as the pageSize test reads it: operation and path-item parameters, inline (loadSpec() rejects any surviving $ref). */
+type DescriptorParameters = {
+  paths?: Record<
+    string,
+    Record<string, { parameters?: DescriptorParameter[] }> & { parameters?: DescriptorParameter[] }
+  >;
+};
+
+type DescriptorParameter = { name?: string; description?: string };
+
+/**
+ * The per_page cap an operation documents, or undefined when the descriptor omits the operation (the LFS routes) or
+ * the operation is not paginated. The cap is not machine-readable: it lives in the description prose, and an
+ * operation paginated without a stated cap takes the standard 100.
+ */
+function documentedPerPageCap(
+  spec: DescriptorParameters,
+  endpoint: TaggedEndpoint,
+): number | undefined {
+  const path = endpointPath(endpoint.route);
+  const method = endpointMethod(endpoint.route).toLowerCase();
+  const pathItem = spec.paths?.[path];
+  const operation = pathItem?.[method];
+  if (!operation) {
+    return undefined;
+  }
+  const parameters = [...(operation.parameters ?? []), ...(pathItem?.parameters ?? [])];
+  const perPage = parameters.find((p) => p.name === "per_page");
+  if (perPage === undefined) {
+    return undefined;
+  }
+  const capMatch = (perPage.description ?? "").match(/max(?:imum)?(?: of)? (\d+)/i);
+  return capMatch ? Number(capMatch[1]) : 100;
 }
 
-/** The descriptor node at `keys`, for the lockstep tests, which walk into schemas the validator does not type. */
-function at(root: unknown, ...keys: string[]): Record<string, unknown> {
-  let node: unknown = root;
-  for (const key of keys) {
-    node = (node as Record<string, unknown>)[key];
-  }
-  return node as Record<string, unknown>;
+function req(overrides: Partial<LoggedRequest>): LoggedRequest {
+  return { method: "GET", pathname: "/", query: "", status: 200, ...overrides };
 }
 
 const line = (violation: OpenApiViolation): string => `${violation.kind}: ${violation.detail}`;
@@ -95,6 +121,40 @@ describe("toJsonSchema", () => {
       { description: "x" },
     ],
     [
+      // GitHub spells a nullable object reference as nullable: true beside allOf [$ref] (label.archived_by);
+      // null must validate, and allOf cannot carry a null branch.
+      "nullable beside a bare allOf moves under an anyOf beside a null branch",
+      [
+        {
+          nullable: true,
+          description: "x",
+          allOf: [{ type: "object", properties: { login: { type: "string" } } }],
+        },
+      ],
+      {
+        description: "x",
+        anyOf: [
+          { allOf: [{ type: "object", properties: { login: { type: "string" } } }] },
+          { type: "null" },
+        ],
+      },
+    ],
+    [
+      // The wrapper admits null through its anyOf, not a type array; a second null branch on the outer oneOf
+      // would make null match two branches and fail exactly-one.
+      "a nullable oneOf whose branch is a nullable object reference gains no second null branch",
+      [
+        {
+          nullable: true,
+          oneOf: [{ nullable: true, allOf: [{ type: "object" }] }, { type: "string" }],
+        },
+        true,
+      ],
+      {
+        oneOf: [{ anyOf: [{ allOf: [{ type: "object" }] }, { type: "null" }] }, { type: "string" }],
+      },
+    ],
+    [
       "nullable beside a bare oneOf gains a null branch (request variant keeps oneOf)",
       [nullableOneOf, true],
       {
@@ -106,6 +166,23 @@ describe("toJsonSchema", () => {
       [nullableOneOf],
       {
         anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }, { type: "null" }],
+      },
+    ],
+    [
+      // Since 24.0.0 the string branch is itself nullable; a second null branch would fail exactly-one.
+      "a nullable oneOf whose branch already takes null gains no second null branch (the 24.0.0 value shape)",
+      [
+        {
+          nullable: true,
+          oneOf: [
+            { type: "string", nullable: true },
+            { type: "array", items: { type: "string" } },
+          ],
+        },
+        true,
+      ],
+      {
+        oneOf: [{ type: ["string", "null"] }, { type: "array", items: { type: "string" } }],
       },
     ],
     [
@@ -332,35 +409,15 @@ describe("OpenApiValidator against the fetched spec", () => {
   });
 
   test("every declared endpoint's pageSize matches the spec's documented per_page cap", () => {
-    // The per_page cap is not machine-readable: it lives in the description prose. GitHub CLAMPS an
-    // oversized per_page and the page loop stops on a short page, so an undeclared sub-100 cap
-    // silently truncates after page one (the variables family is capped at 30).
-    const spec = loadSpec() as {
-      paths?: Record<
-        string,
-        Record<string, { parameters?: unknown[] }> & { parameters?: unknown[] }
-      >;
-    };
-    // loadSpec() rejects any surviving $ref, so parameters are inline objects.
-    const asParam = (param: unknown): { name?: string; description?: string } =>
-      param as { name?: string; description?: string };
+    // GitHub CLAMPS an oversized per_page and the page loop stops on a short page, so an undeclared
+    // sub-100 cap silently truncates after page one (the variables family is capped at 30).
+    const spec = loadSpec() as DescriptorParameters;
     let cappedEndpoints = 0;
     for (const [key, endpoint] of Object.entries(allEndpoints())) {
-      const path = endpointPath(endpoint.route);
-      const method = endpointMethod(endpoint.route).toLowerCase();
-      const pathItem = spec.paths?.[path];
-      const operation = pathItem?.[method];
-      if (!operation) {
-        // Only the routes the descriptor omits (LFS) miss here.
+      const cap = documentedPerPageCap(spec, endpoint);
+      if (cap === undefined) {
         continue;
       }
-      const parameters = [...(operation.parameters ?? []), ...(pathItem?.parameters ?? [])];
-      const perPage = parameters.map(asParam).find((p) => p.name === "per_page");
-      if (perPage === undefined) {
-        continue; // not a paginated endpoint
-      }
-      const capMatch = (perPage.description ?? "").match(/max(?:imum)?(?: of)? (\d+)/i);
-      const cap = capMatch ? Number(capMatch[1]) : 100;
       const expected = Math.min(cap, 100);
       if (expected < 100) {
         cappedEndpoints++;
@@ -682,65 +739,6 @@ describe("validateExchange adapter", () => {
       null,
     );
     expect(errors).toEqual([]);
-  });
-});
-
-describe("mock rule-type catalog lockstep", () => {
-  test("RULESET_RULE_TYPES matches the spec's rules[].type values exactly", async () => {
-    // The mock catalog answers GitHub's real 422 for a typo'd rules[].type while the validator checks
-    // accepted bodies against the SPEC's enums. Drift either falsely 422s a real new type or lets
-    // the mock accept a type the validator flags; pinned equal, a spec refresh is the one update point.
-    const { RULESET_RULE_TYPES } = await import("../mock/support.js");
-    const { paths } = loadSpec();
-    const operations = [
-      at(paths, "/repos/{owner}/{repo}/rulesets", "post"),
-      at(paths, "/repos/{owner}/{repo}/rulesets/{ruleset_id}", "put"),
-    ];
-    for (const operation of operations) {
-      const body = at(operation, "requestBody", "content", "application/json", "schema");
-      const items = at(body, "properties", "rules", "items");
-      // Only TOP-LEVEL variants count: rule parameters nest their own `type` enums (actor kinds and
-      // the like) that a deep walk would wrongly collect.
-      const variants = (items.oneOf ?? items.anyOf ?? []) as Array<Record<string, unknown>>;
-      const specTypes = new Set<string>();
-      for (const variant of variants) {
-        const type = (variant.properties as Record<string, unknown> | undefined)?.type as
-          | { enum?: unknown[]; const?: unknown }
-          | undefined;
-        for (const value of type?.enum ?? (type?.const !== undefined ? [type.const] : [])) {
-          if (typeof value === "string") {
-            specTypes.add(value);
-          }
-        }
-      }
-      expect(specTypes.size).toBeGreaterThan(0);
-      expect([...RULESET_RULE_TYPES].sort()).toEqual([...specTypes].sort());
-    }
-  });
-});
-
-describe("invitation role vocabulary lockstep", () => {
-  test("INVITATION_ROLES matches the spec's repository-invitation permissions enum exactly", async () => {
-    // The collaborators handler gates PATCH-vs-note on this set and the mock clamps stored invitation
-    // permissions into it, so a spec refresh that moves the enum must land here too.
-    const { INVITATION_ROLES } = await import("../../../src/sections/shared/roles.js");
-    const { paths } = loadSpec();
-    const listed = at(paths, "/repos/{owner}/{repo}/invitations", "get", "responses", "200");
-    const getEnum = at(listed, "content", "application/json", "schema", "items", "properties")
-      .permissions as { enum: string[] };
-    const patch = at(paths, "/repos/{owner}/{repo}/invitations/{invitation_id}", "patch");
-    const patchEnum = at(
-      patch,
-      "requestBody",
-      "content",
-      "application/json",
-      "schema",
-      "properties",
-    ).permissions as { enum: string[] };
-    for (const specEnum of [getEnum.enum, patchEnum.enum]) {
-      expect(specEnum.length).toBeGreaterThan(0);
-      expect([...INVITATION_ROLES].sort()).toEqual([...specEnum].sort());
-    }
   });
 });
 

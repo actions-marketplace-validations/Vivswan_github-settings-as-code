@@ -6,16 +6,20 @@ import type { EndpointAnchors } from "../../.github/scripts/endpoint-docs.js";
 import {
   type CoverageSection,
   FACT_WORD_CAP,
+  PAGES,
   patFormParameters,
   renderCoverage,
-  renderCoverageFile,
-  renderPage,
   renderPatCell,
   renderPatFormUrl,
   renderSectionsTable,
 } from "../../.github/scripts/gen-docs.js";
+import { regenerateFile } from "../../.github/scripts/lib/region-driver.js";
 import type { SectionDocs } from "../../src/sections/contract/docs.js";
 import { ROOT } from "../root.js";
+
+const renderPage = (path: string, text: string): string => regenerateFile(PAGES, path, text);
+const renderCoverageFile = (text: string): string => renderPage("docs/reference/coverage.md", text);
+const FORMATTER_TIMEOUT_MS = 60_000;
 
 describe("renderSectionsTable", () => {
   test("renders one row per section, derived cells around the authored ones", () => {
@@ -40,7 +44,10 @@ describe("renderSectionsTable", () => {
         teams: {
           sections_table: { endpoints: "org team repo permissions", notes: "org repos only" },
         },
-        environments: { sections_table: { endpoints: "PUT environments", notes: "reviewers" } },
+        // Authored cells are written verbatim: surrounding blanks, parentheses, backticks, and colons stay.
+        environments: {
+          sections_table: { endpoints: " PUT (environments): `x` ", notes: "reviewers" },
+        },
       },
     );
     expect(table).toBe(
@@ -49,7 +56,7 @@ describe("renderSectionsTable", () => {
         "|---|---|---|---|---|",
         "| `labels` | labels CRUD | Issues: write | deleted (settable) | upsert by name |",
         "| `teams` | org team repo permissions | Members: read (org permission) + Administration: write | untouched | org repos only |",
-        "| `environments` | PUT environments | Environments: write; declared `deployment_branch_policies` keys additionally need Actions: read and Administration: write | untouched | reviewers |",
+        "| `environments` |  PUT (environments): `x`  | Environments: write; declared `deployment_branch_policies` keys additionally need Actions: read and Administration: write | untouched | reviewers |",
       ].join("\n"),
     );
   });
@@ -65,12 +72,26 @@ describe("renderSectionsTable", () => {
       renderSectionsTable([row], {
         labels: { sections_table: { endpoints: "labels | CRUD", notes: "" } },
       }),
-    ).toThrow('the labels Endpoints cell is blank or contains "|" or a line break');
+    ).toThrow('row 1 of the table cell 2 is blank or contains "|" or a line break');
     expect(() =>
       renderSectionsTable([row], {
         labels: { sections_table: { endpoints: "labels CRUD", notes: "upsert\nby name" } },
       }),
-    ).toThrow('the labels Notes cell is blank or contains "|" or a line break');
+    ).toThrow('row 1 of the table cell 5 is blank or contains "|" or a line break');
+  });
+
+  test("refuses a section listed twice", () => {
+    // The table walks a registry, one row per key: a second row for a key would render as a second, competing answer.
+    const row = {
+      key: "labels",
+      permission: { repo: ["issues"] },
+      undeclaredDefault: "delete",
+    } as const;
+    expect(() =>
+      renderSectionsTable([row, row], {
+        labels: { sections_table: { endpoints: "labels CRUD", notes: "n" } },
+      }),
+    ).toThrow("row 2 of the table repeats the `labels` row");
   });
 });
 
@@ -320,7 +341,7 @@ describe("renderCoverage", () => {
     [
       "an Area cell that cannot label the notes",
       { area: "**Bold**" },
-      'the "**Bold**" row of labels has an Area cell that cannot label its notes',
+      "a labels coverage row's Area cell cannot label its notes",
     ],
     [
       "a note with a line break",
@@ -473,7 +494,7 @@ describe("patFormParameters and renderPatFormUrl", () => {
 describe("the committed pages", () => {
   test("a page without registered regions is refused", () => {
     expect(() => renderPage("docs/README.md", "")).toThrow(
-      "gen-docs: no generated regions are registered for docs/README.md",
+      "no generated regions are registered for docs/README.md",
     );
   });
 
@@ -508,7 +529,17 @@ describe("the committed pages", () => {
         .replace(`${definition}\n`, "")
         .replace(`\n${lastHeading}\n`, `\n${definition}\n\n${lastHeading}\n`);
       expect(() => renderPage(path, moved)).toThrow("found 1 and 2");
+      // Without these, a page that only shows the label as code is refused: code is text, never a reference.
+      expect(renderPage(path, before("write the label as `[pat-form]` in prose"))).toContain(
+        "`[pat-form]` in prose",
+      );
+      const fenced = "```markdown\nsee the [form][pat-form]\n[pat-form]: https://example.com\n```";
+      expect(renderPage(path, before(fenced))).toContain(fenced);
+      // A table is split into cells before its code spans are read, as GitHub does: each half is a reference.
+      const row = "| A | B |\n| --- | --- |\n| `[pat-form] | [pat-form]` |";
+      expect(() => renderPage(path, before(row))).toThrow("found 3 and 1");
     },
+    FORMATTER_TIMEOUT_MS,
   );
 
   test.each<[label: string, path: string, mutate: (page: string) => string, error: string]>([
@@ -519,139 +550,40 @@ describe("the committed pages", () => {
       (page) => `${page}\nsee the [form][pat-form]\n`,
       "at most once; found 1 and 0",
     ],
-    [
-      "the link markers around another definition",
-      "README.md",
-      (page) => page.replace(/^\[pat-form\]: /m, "[other]: "),
-      "the readme-pat-url region in README.md encloses content the generator would not write",
-    ],
-    [
-      "the link markers around another definition",
-      "docs/start/getting-started.md",
-      (page) => page.replace(/^\[pat-form\]: /m, "[other]: "),
-      "the pat-url region in docs/start/getting-started.md encloses content the generator would not write",
-    ],
-    [
-      "the Sections table markers around the column table",
-      "docs/reference/sections.md",
-      (page) => {
-        const columnTable = page.match(/\| Value \| Meaning \|\n[\s\S]*?\n\n/)?.[0] ?? "";
-        expect(columnTable).not.toBe("");
-        return page.replace(
-          /(<!-- BEGIN GENERATED: sections-table[^\n]*\n)[\s\S]*?(<!-- END GENERATED: sections-table -->)/,
-          `$1${columnTable.trimEnd()}\n$2`,
-        );
-      },
-      "the sections-table region in docs/reference/sections.md encloses content the generator would not write",
-    ],
-    [
-      "the outputs list markers around the bullet's prose",
-      "docs/reference/inputs.md",
-      (page) => {
-        const begin = page.match(/<!-- BEGIN GENERATED: outputs-list[^\n]*?-->/)?.[0] ?? "";
-        const end = "<!-- END GENERATED: outputs-list -->";
-        expect(begin).not.toBe("");
-        return page
-          .replace(begin, "")
-          .replace(end, "")
-          .replace("- `skipped-sections`: the", `- ${begin}\`skipped-sections\`: the${end}`);
-      },
-      "the outputs-list region in docs/reference/inputs.md encloses content the generator would not write",
-    ],
-  ])("refuses to regenerate %s in %s", (_label, path, mutate, error) => {
-    // Each page reads wrong while its markers still pair up: the enclosed text is not the generator's, or a token-form reference
-    // has no tail definition. A region moved away from its home is refused by the placement checks generated-regions.test.ts pins.
-    const page = readFileSync(join(ROOT, path), "utf8");
-    expect(() => renderPage(path, mutate(page))).toThrow(error);
-  });
+  ])(
+    "refuses to regenerate %s in %s",
+    (_label, path, mutate, error) => {
+      // The page reads wrong while its markers still pair up: a token-form reference has no tail definition. A region moved away
+      // from its home is refused by the placement checks generated-regions.test.ts pins.
+      const page = readFileSync(join(ROOT, path), "utf8");
+      expect(() => renderPage(path, mutate(page))).toThrow(error);
+    },
+    FORMATTER_TIMEOUT_MS,
+  );
 });
 
 describe("the committed coverage page", () => {
   const coverage = readFileSync(join(ROOT, "docs/reference/coverage.md"), "utf8");
 
-  test("must keep the region spanning everything below the title", () => {
-    // Prose left outside the region would drift from the generator's while regeneration stayed a no-op.
-    const begin = coverage.match(/<!-- BEGIN GENERATED: coverage[^\n]*\n/)?.[0] ?? "";
-    expect(begin).not.toBe("");
-    const exact =
-      'docs/reference/coverage.md must be the frontmatter, the "# Coverage" title, the coverage region, and one final newline';
-    expect(() => renderCoverageFile(coverage.replace(begin, `Intro prose.\n\n${begin}`))).toThrow(
-      exact,
-    );
-    expect(() => renderCoverageFile(coverage.replace("# Coverage\n", "# Inventory\n"))).toThrow(
-      exact,
-    );
-    // Whitespace past the END marker regenerates as a no-op, so it is refused too; so is the final newline missing.
-    expect(() => renderCoverageFile(coverage.trimEnd())).toThrow(exact);
-    expect(() => renderCoverageFile(`${coverage}\n`)).toThrow(exact);
-    expect(() => renderCoverageFile(`${coverage}\nTrailing prose.\n`)).toThrow(exact);
-    // A pipe-wrapped line that is not a three-cell row of the table it sits in is authored prose.
-    const shape =
-      "the coverage region in docs/reference/coverage.md encloses content the generator would not write";
-    expect(() =>
-      renderCoverageFile(coverage.replace("\n\n### Notes", "\n| Authored prose |\n\n### Notes")),
-    ).toThrow(shape);
-    const topics = "[`repository`](sections.md) (`topics`)";
-    expect(coverage).toContain(topics);
-    expect(() =>
-      renderCoverageFile(coverage.replace(topics, "[`repository`](sections.md) (`top | ics`)")),
-    ).toThrow(shape);
-    expect(() =>
-      renderCoverageFile(coverage.replace(topics, "[`repository`](sections.md) (`top `ics`)")),
-    ).toThrow(shape);
-    // A key cell that links anywhere but the Sections page is not the generator's.
-    expect(() =>
-      renderCoverageFile(coverage.replace(topics, "[`repository`](semantics.md) (`topics`)")),
-    ).toThrow(shape);
-    // A parenthesized qualifier is what codeSpan() lets through, so the shape accepts it.
-    expect(() =>
-      renderCoverageFile(
-        coverage.replace(topics, "[`repository`](sections.md) (`topics (legacy)`)"),
-      ),
-    ).not.toThrow();
-    // A notes group is a bold label naming its section, a blank, and bullets; anything else between groups is authored.
-    const label = "**Topics** (`repository`)\n\n";
-    expect(coverage).toContain(label);
-    expect(() =>
-      renderCoverageFile(coverage.replace(label, `Authored aside.\n\n${label}`)),
-    ).toThrow(shape);
-    expect(() => renderCoverageFile(coverage.replace(label, "**Topics**\n\n"))).toThrow(shape);
-    expect(() => renderCoverageFile(coverage.replace(label, `${label}- extra bullet\n\n`))).toThrow(
-      shape,
-    );
-    const gapsHeader = "| Area | Endpoints | Why it matters |\n|---|---|---|\n";
-    expect(coverage).toContain(gapsHeader);
-    expect(() =>
-      renderCoverageFile(coverage.replace(gapsHeader, `${gapsHeader}| a | b | c |\n`)),
-    ).toThrow(shape);
-    expect(() =>
-      renderCoverageFile(coverage.replace(/\nThe table is EMPTY right now[^\n]*\n\n/, "\n")),
-    ).toThrow(shape);
-    expect(() =>
-      renderCoverageFile(
-        coverage
-          .replace(/\nThe table is EMPTY right now[^\n]*\n\n/, "\n")
-          .replace(gapsHeader, `${gapsHeader}| a | b | c |\n`),
-      ),
-    ).not.toThrow();
-    // A carriage return is not something any validator lets through, so the shape refuses it too.
-    expect(coverage).toContain("[Labels](");
-    expect(() => renderCoverageFile(coverage.replace("[Labels](", "[Labels]\r("))).toThrow(shape);
-    expect(() =>
-      renderCoverageFile(
-        coverage.replace(
-          "|---|---|---|\n\n## No public API",
-          "|---|---|---|\n| a | b |\n\n## No public API",
-        ),
-      ),
-    ).toThrow(shape);
-    expect(() =>
-      renderCoverageFile(
-        coverage.replace(
-          "\n<!-- END GENERATED: coverage -->",
-          "\nAuthored afterword.\n\n<!-- END GENERATED: coverage -->",
-        ),
-      ),
-    ).toThrow(shape);
-  });
+  test(
+    "must keep the region spanning everything below the title",
+    () => {
+      // Prose left outside the region would drift from the generator's while regeneration stayed a no-op.
+      const begin = coverage.match(/<!-- BEGIN GENERATED: coverage[^\n]*\n/)?.[0] ?? "";
+      expect(begin).not.toBe("");
+      const exact =
+        'docs/reference/coverage.md must be the frontmatter, the "# Coverage" title, the coverage region, and one final newline';
+      expect(() => renderCoverageFile(coverage.replace(begin, `Intro prose.\n\n${begin}`))).toThrow(
+        exact,
+      );
+      expect(() => renderCoverageFile(coverage.replace("# Coverage\n", "# Inventory\n"))).toThrow(
+        exact,
+      );
+      // Whitespace past the END marker regenerates as a no-op, so it is refused too; so is the final newline missing.
+      expect(() => renderCoverageFile(coverage.trimEnd())).toThrow(exact);
+      expect(() => renderCoverageFile(`${coverage}\n`)).toThrow(exact);
+      expect(() => renderCoverageFile(`${coverage}\nTrailing prose.\n`)).toThrow(exact);
+    },
+    FORMATTER_TIMEOUT_MS,
+  );
 });

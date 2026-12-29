@@ -27,7 +27,7 @@ describe("a Pages field the update cannot set is refused at parse, naming the ke
     [
       "html_url",
       "https://o.github.io/r/",
-      "GitHub mints the site address from the repository and `cname`; declare `cname` for a custom domain",
+      'GitHub mints the site address from the repository and "cname"; declare "cname" for a custom domain',
     ],
     ["status", "built", "it reports the latest build's outcome"],
     [
@@ -48,12 +48,21 @@ describe("a Pages field the update cannot set is refused at parse, naming the ke
     [
       "https_certificate",
       { state: "approved" },
-      "GitHub provisions the certificate for `cname`; declare `cname` and `https_enforced`",
+      'GitHub provisions the certificate for "cname"; declare "cname" and "https_enforced"',
     ],
   ])("%s", (key, value, fix) => {
     expect(issues({ build_type: "workflow", [key]: value })).toEqual([
       `pages.${key}: ${REPORTED(fix)}`,
     ]);
+  });
+
+  test("an empty mapping is refused at parse, naming the three intents it could have meant", () => {
+    // The update endpoint rejects an empty body, so the old plan-time note left a file that ran and configured nothing.
+    const refusal =
+      "pages: an empty mapping configures nothing; declare at least one field, declare pages: null to disable the site, or remove the section";
+    expect(issues({})).toEqual([refusal]);
+    // A library caller's undefined field is dropped by JSON, so the body GitHub would see is the same empty one.
+    expect(issues({ https_enforced: undefined })).toEqual([refusal]);
   });
 
   test("the fields the update takes parse, and null turns the site off", () => {

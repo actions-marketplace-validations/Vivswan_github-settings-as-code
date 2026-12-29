@@ -11,23 +11,40 @@ import {
   injectMarkerLabel,
   MARKER_LABEL,
   MARKER_LABEL_CONFIG,
+  mayHoldMarkerLabel,
 } from "../../src/report/issue-report.js";
 import type { SettingsFile } from "../../src/schema.js";
+import { expectSealed } from "../io/leak-sweep.js";
 import { MockApi, type Route } from "../mock-api.js";
 
+/** The private target every case reports on. */
 const SLUG = { owner: "o", name: "private-repo", slug: "o/private-repo" };
+
+/** The write that creates the marker label. */
 const LABEL_CREATE = "POST /repos/o/private-repo/labels";
+
+/** The lookup of the issues carrying the marker label, first page. */
 const LABEL_LOOKUP =
   "GET /repos/o/private-repo/issues?state=all&labels=settings-as-code-report&per_page=100&page=1";
+
+/** Its second page. */
 const LABEL_LOOKUP_PAGE_2 =
   "GET /repos/o/private-repo/issues?state=all&labels=settings-as-code-report&per_page=100&page=2";
+
+/** The write that opens a new report issue. */
 const ISSUE_CREATE = "POST /repos/o/private-repo/issues";
+
+/** The newest-first scan of every issue, for a report found by its title when none carries the label. */
 const TITLE_SCAN =
   "GET /repos/o/private-repo/issues?state=all&sort=created&direction=desc&per_page=100&page=1";
+
 /** The quiet path of mode on-failure: only open marker issues are looked up, and nothing is created. */
 const OPEN_LOOKUP_PATH =
   "/repos/o/private-repo/issues?state=open&labels=settings-as-code-report&per_page=100&page=1";
+
+/** That lookup as a route key. */
 const OPEN_LOOKUP = `GET ${OPEN_LOOKUP_PATH}`;
+
 /** No write reached the target: what a failure before its first write carries. */
 const NOTHING_LANDED = { labelCreated: false, createdIssue: null };
 
@@ -341,7 +358,7 @@ describe("deliverIssueReport", () => {
     });
   });
 
-  test("a request with no HTTP answer is the same slug-free warning, on the label create and on the lookup", async () => {
+  test("a request with no HTTP answer is the same warning on the label create and on the lookup, free of the slug the client's own line carried", async () => {
     // The client's line embeds the request path (the private slug), so the warning names neither.
     const failed = `POST /repos/o/private-repo/labels failed: socket hang up. Check network connectivity from the runner to https://api.test, then re-run`;
     const warning =
@@ -362,7 +379,9 @@ describe("deliverIssueReport", () => {
     });
     const result = await deliverIssueReport(onLookup, SLUG, "body", true, "always");
     expect(result).toEqual({ landed: NOTHING_LANDED, warning });
-    expect(JSON.stringify(result)).not.toContain("o/private-repo");
+    expectSealed({ result: JSON.stringify(result) }, { "the client's line": failed }, [
+      "o/private-repo",
+    ]);
   });
 
   test("a client that throws instead of answering never escapes; the warning stays slug-free", async () => {
@@ -454,14 +473,26 @@ describe("deliverIssueReport under mode: on-failure", () => {
       },
       /^could not deliver the private report \(HTTP 403\)\. To fix, grant "Issues"/,
     ],
-  ])("a failing %s is a safe warning, never the slug", async (_failing, routes, warning) => {
-    const result = await deliverIssueReport(new MockApi(routes), SLUG, "body", false, "on-failure");
-    expect(result).toEqual({
-      landed: NOTHING_LANDED,
-      warning: expect.stringMatching(warning),
-    });
-    expect(JSON.stringify(result)).not.toContain("o/private-repo");
-  });
+  ])(
+    "a failing %s is a safe warning, never the slug GitHub's message carried",
+    async (_failing, routes, warning) => {
+      const result = await deliverIssueReport(
+        new MockApi(routes),
+        SLUG,
+        "body",
+        false,
+        "on-failure",
+      );
+      expect(result).toEqual({
+        landed: NOTHING_LANDED,
+        warning: expect.stringMatching(warning),
+      });
+      const messages = Object.values(routes).map((route) => route.error?.message ?? "");
+      expectSealed({ result: JSON.stringify(result) }, { "mocked errors": messages.join("\n") }, [
+        "o/private-repo",
+      ]);
+    },
+  );
 
   test("needs-attention requests are identical to always, on both upsert paths", async () => {
     const sequence = async (routes: Record<string, Route>, mode: IssueReportMode) => {
@@ -488,6 +519,33 @@ describe("deliverIssueReport under mode: on-failure", () => {
     const created = await sequence(createRoutes(), "on-failure");
     expect(created).toEqual(await sequence(createRoutes(), "always"));
     expect(created.some((c) => `${c.method} ${c.path}` === ISSUE_CREATE)).toBe(true);
+  });
+});
+
+describe("mayHoldMarkerLabel", () => {
+  const READ = `GET /repos/o/private-repo/labels/${MARKER_LABEL}`;
+  const failed = (status: number): Route => ({ error: { status, message: "CANARY", body: "" } });
+
+  // Only a 404 may leave the marker undeclared: were a failed read to do it too, an apply would delete a label it never saw.
+  test.each<[string, Route, boolean]>([
+    ["the label (200)", { data: MARKER_LABEL_CONFIG }, true],
+    ["no such label (404)", failed(404), false],
+    ["a denial (403)", failed(403), true],
+    ["a server error (500)", failed(500), true],
+    ["no HTTP answer", { failed: `${READ}: the transport failed` }, true],
+  ])("%s answers %p, after one read", async (_name, route, held) => {
+    const api = new MockApi({ [READ]: route });
+    expect(await mayHoldMarkerLabel(api, SLUG)).toBe(held);
+    expect(api.calls.map((c) => `${c.method} ${c.path}`)).toEqual([READ]);
+  });
+
+  test("a client that throws instead of answering is read like any failed read, and its message never escapes", async () => {
+    // The thrown message embeds the request path, which names the private slug.
+    const api = new MockApi({});
+    api.tryRequest = async (method, path) => {
+      throw new Error(`${method} ${path}: connection reset`);
+    };
+    expect(await mayHoldMarkerLabel(api, SLUG)).toBe(true);
   });
 });
 

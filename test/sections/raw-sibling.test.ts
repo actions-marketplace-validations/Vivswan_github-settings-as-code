@@ -1,33 +1,18 @@
 /**
- * A rule of a registered shape meets the raw value of a sibling that failed its type (reportingBesideFailures in
- * src/sections/contract/module.ts), and a throw there is swallowed with the findings the rule had not reached. The
- * walk takes the structure from the authored document schema (the loosened shape hides a knobbed list behind its
- * routed transform), builds one well-typed value per section plus a variant per other value a field admits (so a
- * rule gated on a flag or an option runs), then puts each raw value at every property and list item in turn and runs
- * document validation, which parses the registered shape; the seam reports every swallowed throw.
+ * A rule of a registered shape meets the raw value of a sibling that failed its type (rule() in
+ * src/sections/shared/schema-helpers.ts), and a throw there is a bug that ends the parse. The walk takes the
+ * structure from the authored document schema (a section's routed() shape hides a knobbed list behind its transform),
+ * builds one well-typed value per section plus a variant per other value a field admits (so a rule gated on a flag
+ * or an option runs), then puts each raw value at every property and list item in turn and runs document
+ * validation, which parses the registered shape; a throw anywhere is the finding.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { validateSectionShapes } from "../../src/engine/validate.js";
 import { SECTION_KEYS, type SectionKey, SettingsFile } from "../../src/schema.js";
-import { loosen, observeSwallowedThrows } from "../../src/sections/contract/module.js";
-
-/** The zod internals the walk reads (the loosen() idiom). */
-interface DefView {
-  type: string;
-  shape?: Record<string, z.ZodType>;
-  element?: z.ZodType;
-  innerType?: z.ZodType;
-  options?: readonly z.ZodType[];
-  valueType?: z.ZodType;
-  entries?: Record<string, unknown>;
-  values?: readonly unknown[];
-}
-
-function defOf(schema: z.ZodType): DefView {
-  return (schema as unknown as { _zod: { def: DefView } })._zod.def;
-}
+import { rule } from "../../src/sections/shared/schema-helpers.js";
+import { schemaNode } from "../../src/sections/shared/schema-node.js";
 
 function first<T>(items: readonly T[] | undefined, what: string): T {
   const item = items?.[0];
@@ -43,37 +28,39 @@ function first<T>(items: readonly T[] | undefined, what: string): T {
  * parse. A default wrapper unwraps to its inner type: the default value is what absence parses to, not a raw value.
  */
 function canonical(schema: z.ZodType): unknown {
-  const def = defOf(schema);
-  switch (def.type) {
+  const node = schemaNode(schema);
+  switch (node.kind) {
     case "object":
       return Object.fromEntries(
-        Object.entries(def.shape ?? {}).map(([key, value]) => [key, canonical(value)]),
+        Object.entries(node.shape).map(([key, value]) => [key, canonical(value)]),
       );
     case "array":
-      return [canonical(def.element as z.ZodType)];
+      return [canonical(node.element)];
     case "record":
-      return { key: canonical(def.valueType as z.ZodType) };
-    case "optional":
-    case "nullable":
-    case "default":
-      return canonical(def.innerType as z.ZodType);
+      return { key: canonical(node.value) };
+    case "wrapper":
+      return canonical(node.inner);
     case "union":
-      return canonical(first(def.options, "union"));
-    case "string":
-    case "unknown":
-      return "a";
-    case "number":
-      return 1;
-    case "boolean":
-      return true;
-    case "null":
-      return null;
-    case "enum":
-      return first(Object.values(def.entries ?? {}), "enum");
-    case "literal":
-      return first(def.values, "literal");
-    default:
-      throw new Error(`no well-typed value for a "${def.type}" node; teach canonical() the node`);
+      return canonical(first(node.options, "union"));
+    case "leaf":
+      switch (node.type) {
+        case "string":
+        case "unknown":
+          return "a";
+        case "number":
+          return 1;
+        case "boolean":
+          return true;
+        case "null":
+          return null;
+        case "enum":
+        case "literal":
+          return first(node.values, node.type);
+        default:
+          throw new Error(
+            `no well-typed value for a "${node.type}" node; teach canonical() the node`,
+          );
+      }
   }
 }
 
@@ -82,19 +69,25 @@ const ABSENT = Symbol("absent");
 
 /** The other well-typed values a node admits: absence, null, false, the other options of an enum or union. */
 function alternatives(schema: z.ZodType): unknown[] {
-  const def = defOf(schema);
-  switch (def.type) {
-    case "optional":
-    case "default":
-      return [ABSENT, ...alternatives(def.innerType as z.ZodType)];
-    case "nullable":
-      return [null, ...alternatives(def.innerType as z.ZodType)];
+  const node = schemaNode(schema);
+  switch (node.kind) {
+    case "wrapper":
+      switch (node.wrap) {
+        case "optional":
+        case "default":
+          return [ABSENT, ...alternatives(node.inner)];
+        case "nullable":
+          return [null, ...alternatives(node.inner)];
+        default:
+          return [];
+      }
     case "union":
-      return (def.options ?? []).slice(1).map(canonical);
-    case "boolean":
-      return [false];
-    case "enum":
-      return Object.values(def.entries ?? {}).slice(1);
+      return node.options.slice(1).map(canonical);
+    case "leaf":
+      if (node.type === "boolean") {
+        return [false];
+      }
+      return node.type === "enum" ? node.values.slice(1) : [];
     default:
       return [];
   }
@@ -109,16 +102,14 @@ interface Gate {
 
 /** Every property below the canonical value with each other value it admits, one Gate per pair. */
 function gates(schema: z.ZodType, prefix: readonly Step[] = []): Gate[] {
-  const def = defOf(schema);
-  switch (def.type) {
-    case "optional":
-    case "nullable":
-    case "default":
-      return gates(def.innerType as z.ZodType, prefix);
+  const node = schemaNode(schema);
+  switch (node.kind) {
+    case "wrapper":
+      return gates(node.inner, prefix);
     case "union":
-      return gates(first(def.options, "union"), prefix);
+      return gates(first(node.options, "union"), prefix);
     case "object":
-      return Object.entries(def.shape ?? {}).flatMap(([key, property]) => {
+      return Object.entries(node.shape).flatMap(([key, property]) => {
         const path = [...prefix, key];
         return [
           ...alternatives(property).map((value) => ({ path, value })),
@@ -126,10 +117,10 @@ function gates(schema: z.ZodType, prefix: readonly Step[] = []): Gate[] {
         ];
       });
     case "array":
-      return gates(def.element as z.ZodType, [...prefix, 0]);
+      return gates(node.element, [...prefix, 0]);
     case "record":
-      return gates(def.valueType as z.ZodType, [...prefix, "key"]);
-    default:
+      return gates(node.value, [...prefix, "key"]);
+    case "leaf":
       return [];
   }
 }
@@ -178,35 +169,27 @@ function replacedAt(value: unknown, path: readonly Step[], replacement: unknown)
 
 /** A YAML alias to an ancestor: the raw walk in engine/validate.ts passes a cycle on to the shape, so a rule meets it. */
 const CYCLE: Record<string, unknown> = {};
+
 CYCLE.self = CYCLE;
 
-/**
- * What a failed sibling leaves in a rule's hands: one value of each JSON kind (the string is one a table lookup finds
- * on Object.prototype), the empty and false primitives (each satisfies a guard written for the other kind: a
- * `.length === 0` read, a falsy test, `[0]` of a string), a number that is not one, a mapping no string conversion
- * survives and a cycle JSON.stringify refuses (a bare rendering into a message throws on either), a mapping whose
- * length is such a value (a length check compares it), and absence (a valid one at a node changes nothing).
- */
+/** What a failed sibling leaves in a rule's hands: one value of each JSON kind, and the ones a guard written for another kind lets through. */
 const RAW_VALUES: readonly unknown[] = [
   1,
-  0,
-  Number.NaN,
+  0, // the empty and false primitives each satisfy a guard written for the other kind: a `.length === 0` read, a falsy test, `[0]` of a string
+  Number.NaN, // a number that is not one
   null,
   false,
-  "toString",
+  "toString", // a string a table lookup finds on Object.prototype
   "",
   {},
-  { toString: null },
-  { length: { toString: null } },
-  CYCLE,
+  { toString: null }, // a mapping no string conversion survives: a bare rendering into a message throws
+  { length: { toString: null } }, // a mapping whose length is such a value: a length check compares it
+  CYCLE, // a cycle JSON.stringify refuses
   [],
-  ABSENT,
+  ABSENT, // absence: a valid value at a node changes nothing
 ];
 
-/**
- * A rule that runs only for a specific string (the wildcard sweep of branches) needs a base holding it, which the
- * generated bases cannot know; these are walked the same way, without variants.
- */
+/** Bases a rule that runs only for a specific string (the wildcard sweep of branches) needs, which the generated bases cannot know; walked the same way, without variants. */
 const SEEDED_BASES: Partial<Record<SectionKey, readonly unknown[]>> = {
   branches: [
     [
@@ -278,18 +261,40 @@ function basesOf(key: SectionKey): Base[] {
   ];
 }
 
-describe("every rule of a registered shape tolerates a raw sibling", () => {
-  const swallowed: unknown[] = [];
-  beforeAll(() => observeSwallowedThrows((error) => swallowed.push(error)));
-  afterAll(() => observeSwallowedThrows(null));
+/** One line per throw, under the first base that reached it: the variants repeat a throw at the same path. */
+function throwsAcross(key: SectionKey, parse: (document: unknown) => void): string[] {
+  const thrown = new Map<string, string>();
+  for (const base of basesOf(key)) {
+    for (const path of pathsBelow(base.value)) {
+      for (const [where, document] of placements(base.value, path)) {
+        try {
+          parse(document);
+        } catch (error) {
+          const site = `${key}${where}: ${String(error)}`;
+          thrown.set(site, thrown.get(site) ?? `${site}${base.label}`);
+        }
+      }
+    }
+  }
+  return [...thrown.values()];
+}
 
-  test("control: the seam reports a rule that throws on a raw item beside the item's own issue", () => {
-    const throwing = z.object({ list: z.array(z.string()) }).superRefine((value) => {
-      value.list.map((item) => item.toLowerCase());
+describe("every rule of a registered shape tolerates a raw sibling", () => {
+  test("control: a rule that throws on a raw item beside the item's own issue ends the parse with the throw", () => {
+    const throwing = z.object({ list: z.array(z.string()) }).check(
+      rule((value) => {
+        value.list.map((item) => item.toLowerCase());
+      }),
+    );
+    expect(() => throwing.safeParse({ list: [1] })).toThrow(TypeError);
+  });
+
+  test("control: the sweep records a throw from the parse it runs, naming the section and the site", () => {
+    const planted = throwsAcross("labels", () => {
+      throw new TypeError("planted");
     });
-    swallowed.length = 0;
-    expect(loosen(throwing).safeParse({ list: [1] }).success).toBe(false);
-    expect(swallowed.map((error) => (error as Error).constructor.name)).toEqual(["TypeError"]);
+    expect(planted.length).toBeGreaterThan(0);
+    expect(planted.every((line) => /^labels.*: TypeError: planted/.test(line))).toBe(true);
   });
 
   test("control: the walk reaches a rule gated on a flag and a property left out", () => {
@@ -307,20 +312,8 @@ describe("every rule of a registered shape tolerates a raw sibling", () => {
   });
 
   test.each([...SECTION_KEYS])("%s: no rule throws with a raw value at any path", (key) => {
-    // One line per throw, under the first base that reached it: the variants repeat a throw at the same path.
-    const thrown = new Map<string, string>();
-    for (const base of basesOf(key)) {
-      for (const path of pathsBelow(base.value)) {
-        for (const [where, document] of placements(base.value, path)) {
-          swallowed.length = 0;
-          validateSectionShapes({ [key]: document }, "test");
-          for (const error of swallowed) {
-            const site = `${key}${where}: ${String(error)}`;
-            thrown.set(site, thrown.get(site) ?? `${site}${base.label}`);
-          }
-        }
-      }
-    }
-    expect([...thrown.values()]).toEqual([]);
+    expect(
+      throwsAcross(key, (document) => validateSectionShapes({ [key]: document }, "test")),
+    ).toEqual([]);
   });
 });

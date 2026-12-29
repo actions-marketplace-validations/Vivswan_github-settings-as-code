@@ -8,13 +8,13 @@ import {
   generatorFromSlice,
   type Json,
   maybeWrapUndeclared,
-} from "../../e2e/gen-support.js";
-import type { Rng } from "../../e2e/prng.js";
+} from "../../e2e/generators/gen-support.js";
+import type { Rng } from "../../e2e/generators/prng.js";
 
+/** The name pool; an index suffix inside the pool keeps the exact-name natural key unique. */
 const NAMES = ["internal-api-token", "staging-key", "vendor-secret", "license-key"] as const;
-// Every pool value passes the syntax check (generatorFromSlice validates each draw against the slice), and
-// three spell Hyperscan-only forms the check translates; the refused draw lives in the invalid-settings
-// catalog (test/e2e/generators.ts), predicted by the same check.
+
+/** No pool value carries a look-behind, the one form the mock refuses, so every draw creates. */
 const PATTERNS = [
   "int_[a-z0-9]{8}",
   "key-[0-9]{6}",

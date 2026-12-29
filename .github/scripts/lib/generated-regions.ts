@@ -1,9 +1,20 @@
-// The marker grammar every generator splices through: `BEGIN GENERATED: <name> (hint)` to
-// `END GENERATED: <name>`, each written in the comment syntax of the file's own language, and
-// the placement check each region passes before its splice (a RegionSpec says where it belongs).
+/**
+ * The marker grammar every generator splices through: `BEGIN GENERATED: <name> (hint)` to
+ * `END GENERATED: <name>`, each written in the comment syntax of the file's own language, and
+ * the three checks each region passes before its splice: its markers pair up, they sit where the
+ * region's declaration says, and no other region's marker sits between them. A region belongs to
+ * its generator: whatever sits between its markers is overwritten on the next regeneration, unread,
+ * so hand-written text belongs outside the markers. Committed text that lands inside shows in the
+ * diff of the regenerated file and stays in git; uncommitted text is gone.
+ */
 
 import { extname } from "node:path";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTable } from "micromark-extension-gfm-table";
+import { visitParents } from "unist-util-visit-parents";
 import { Parser } from "yaml";
+import { formatted } from "./biome-format.js";
 
 /** Which comment syntax a file's markers use: a complete `<!-- -->` comment, or a whole-line YAML `#` comment. */
 export type MarkerSyntax = "html" | "yaml";
@@ -28,7 +39,15 @@ export function markerSyntaxFor(path: string): MarkerSyntax {
 
 // The name is spliced into a regex unescaped, so the grammar admits only regex-literal characters.
 const REGION_NAME_CLASS = "[a-z0-9-]+";
+
+// A whole name, as regionBounds() admits it.
 const REGION_NAME = new RegExp(`^${REGION_NAME_CLASS}$`);
+
+// The name inside a marker's own text.
+const MARKED_NAME = new RegExp(` GENERATED: (${REGION_NAME_CLASS})`);
+
+/** A docs path for biome's markdown formatter: it picks the language and the config's overrides from the path, which need not exist. */
+const MARKDOWN_PATH = "docs/generated-region.md";
 
 function markerText(kind: "BEGIN" | "END", name: string): string {
   const hint = kind === "BEGIN" ? String.raw`(?: \([^)\n]*\))?` : "";
@@ -89,9 +108,33 @@ function markerSpans(
   });
 }
 
-/** True when `text` carries a BEGIN marker of any region in `syntax`: the scan the generated-output table is pinned against. */
-export function hasGeneratedRegion(text: string, syntax: MarkerSyntax): boolean {
-  return markerSpans(text, "BEGIN", REGION_NAME_CLASS, syntax).length > 0;
+/** The region name of every BEGIN marker `text` carries in `syntax`, in file order: the scan the generated-output table and the build:check runner read. */
+export function regionNames(text: string, syntax: MarkerSyntax): string[] {
+  return markerSpans(text, "BEGIN", REGION_NAME_CLASS, syntax).flatMap(
+    ([start, end]) => MARKED_NAME.exec(text.slice(start, end))?.[1] ?? [],
+  );
+}
+
+/** Region `name`'s marker spans, or why its markers do not pair up, ending with the fix. */
+function markerPair(
+  text: string,
+  name: string,
+  syntax: MarkerSyntax,
+): { begin: MarkerSpan; end: MarkerSpan } | string {
+  if (!REGION_NAME.test(name)) {
+    return `a region name is lowercase letters, digits, and dashes; got "${name}"`;
+  }
+  const begins = markerSpans(text, "BEGIN", name, syntax);
+  const ends = markerSpans(text, "END", name, syntax);
+  const [begin] = begins;
+  const [end] = ends;
+  if (begin === undefined || end === undefined || begins.length !== 1 || ends.length !== 1) {
+    return `region "${name}" needs exactly one BEGIN and one END marker, found ${begins.length} and ${ends.length}; restore the missing marker or delete the repeated one`;
+  }
+  if (end[0] < begin[1]) {
+    return `region "${name}" has its END marker before its BEGIN marker; put the BEGIN marker first`;
+  }
+  return { begin, end };
 }
 
 /** Region `name`'s marker spans: exactly one BEGIN and one END, in that order, else a throw. */
@@ -100,22 +143,11 @@ export function regionBounds(
   name: string,
   syntax: MarkerSyntax,
 ): { begin: MarkerSpan; end: MarkerSpan } {
-  if (!REGION_NAME.test(name)) {
-    throw new Error(`a region name is lowercase letters, digits, and dashes; got "${name}"`);
+  const pair = markerPair(text, name, syntax);
+  if (typeof pair === "string") {
+    throw new Error(pair);
   }
-  const begins = markerSpans(text, "BEGIN", name, syntax);
-  const ends = markerSpans(text, "END", name, syntax);
-  const [begin] = begins;
-  const [end] = ends;
-  if (begin === undefined || end === undefined || begins.length !== 1 || ends.length !== 1) {
-    throw new Error(
-      `region "${name}" needs exactly one BEGIN and one END marker, found ${begins.length} and ${ends.length}`,
-    );
-  }
-  if (end[0] < begin[1]) {
-    throw new Error(`region "${name}" has its END marker before its BEGIN marker`);
-  }
-  return { begin, end };
+  return pair;
 }
 
 /** `text` with the span strictly between region `name`'s markers replaced by `body`, markers kept. */
@@ -130,157 +162,154 @@ export function replaceRegion(
 }
 
 /**
- * Where a region belongs in its file. Markdown regions sit under a heading (the nearest ATX
- * heading line above both markers, hashes included) or close the file; YAML regions sit directly
- * under a top-level mapping key and end its mapping.
+ * Where a region belongs in its file. Markdown regions sit under a heading (the nearest heading
+ * above both markers, as its source reads, hashes included) or close the file; YAML regions sit
+ * directly under a top-level mapping key and end its mapping.
  */
-type RegionPlacement =
+export type RegionPlacement =
   | { readonly kind: "under-heading"; readonly heading: string }
   | { readonly kind: "tail" }
   | { readonly kind: "under-key"; readonly key: string };
 
-/** A generated region as its generator declares it: its markers' name, its home, and the shape of its body. */
-export interface RegionSpec {
+/**
+ * One region a generator owns: its markers' name, where they belong, and the body it writes between them. The body
+ * is every byte between the markers, so a region on its own lines wraps its text in block() or markdownBlock().
+ */
+export interface GeneratedRegion {
+  /** The markers' name: lowercase letters, digits, and dashes. */
   readonly name: string;
+
+  /** Where the markers must sit, checked before any splice. */
   readonly placement: RegionPlacement;
-  /** Matches every body this generator could have written (stale or fresh), and nothing authored. */
-  readonly body: RegExp;
+
+  /** The body, rendered when the file is regenerated. */
+  readonly render: () => string;
 }
 
+/** `text` as the body of a block region: on the lines between the markers, each marker owning its line. */
+export function block(text: string): string {
+  return `\n${text}\n`;
+}
+
+/**
+ * `text` as the body of a block region in a markdown page, formatted as biome formats the page (without the final
+ * newline biome adds), since the lint judges a committed page like hand-written markdown. A region in a YAML file
+ * stays with block(): its body is formatted in the file's context, never alone.
+ */
+export function markdownBlock(text: string): string {
+  return block(formatted(MARKDOWN_PATH, text).replace(/\n$/, ""));
+}
+
+type MarkdownTree = ReturnType<typeof fromMarkdown>;
+type MarkdownNode = MarkdownTree | MarkdownTree["children"][number];
+
 interface MarkdownScan {
-  /** Fenced code blocks, an unclosed one running to the end of the text. */
-  readonly fenced: readonly MarkerSpan[];
-  /** Raw HTML blocks, from the opening tag's line to the end of the line closing it (or of the text). */
-  readonly raw: readonly MarkerSpan[];
-  /** Blockquoted lines, whole. */
+  /** Code blocks, fenced or indented, as CommonMark closes them: an unclosed fence runs to the end of its container. */
+  readonly code: readonly MarkerSpan[];
+
+  /** Inline code spans, backticks included. */
+  readonly codeSpans: readonly MarkerSpan[];
+
+  /** HTML nodes, block or inline; a block runs to the line its kind ends on, or the end of its container. */
+  readonly html: readonly MarkerSpan[];
+
+  /** Blockquotes, whole. */
   readonly quoted: readonly MarkerSpan[];
-  /** ATX headings outside all three, each as its trimmed line. */
+
+  /** Headings outside every blockquote, each as its trimmed source. */
   readonly headings: ReadonlyArray<{ readonly offset: number; readonly text: string }>;
 }
 
-/** The container a line sits in: up to `limit` blockquote markers stripped, and the content after them. */
-function unquoted(line: string, limit: number): { depth: number; body: string } {
-  let depth = 0;
-  let body = line;
-  for (
-    let marker = body.match(/^ {0,3}> ?/);
-    marker !== null && depth < limit;
-    marker = body.match(/^ {0,3}> ?/)
-  ) {
-    depth += 1;
-    body = body.slice(marker[0].length);
+function nodeSpan(node: MarkdownNode): MarkerSpan {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) {
+    throw new Error(`BUG: mdast-util-from-markdown left a ${node.type} node without a position`);
   }
-  return { depth, body };
+  return [start, end];
 }
 
-/** A fenced code block or raw HTML block still open, with the blockquote depth it opened at. */
-type OpenBlock =
-  | { kind: "fence"; start: number; depth: number; char: string; length: number }
-  | { kind: "raw"; start: number; depth: number };
-
-const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const HEADING_LINE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
-// A raw HTML block (CommonMark's first kind) opens only at block position, on one of four tags
-// followed by a delimiter, and ends on a line holding any of their closing tags.
-const RAW_OPEN = /^ {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
-const RAW_CLOSE = /<\/(?:pre|script|style|textarea)>/i;
-
-// One pass over CommonMark's fence, raw-block, and blockquote rules: a block opens and closes only
-// by its own rule at its own blockquote depth, and everything inside it (fence-, tag-, and
-// heading-shaped lines) is content. The test suite names each rule.
+// The parser applies CommonMark's container rules, so a fence-, tag-, or heading-shaped line inside a
+// code block, an HTML block, or a deeper blockquote is content, never a block of its own. Tables are
+// parsed as GitHub does: a table ends at the next block, so an indented line after one is code.
 function scanMarkdown(text: string): MarkdownScan {
-  const fenced: MarkerSpan[] = [];
-  const raw: MarkerSpan[] = [];
+  const code: MarkerSpan[] = [];
+  const codeSpans: MarkerSpan[] = [];
+  const html: MarkerSpan[] = [];
   const quoted: MarkerSpan[] = [];
   const headings: Array<{ offset: number; text: string }> = [];
-  let open: OpenBlock | undefined;
-  let offset = 0;
-  const close = (block: OpenBlock, stop: number): void => {
-    (block.kind === "fence" ? fenced : raw).push([block.start, stop]);
-    open = undefined;
+  // The span list each node type feeds; a heading is read for its text instead.
+  const spansByType: Readonly<Record<string, MarkerSpan[]>> = {
+    code,
+    inlineCode: codeSpans,
+    html,
+    blockquote: quoted,
   };
-  for (const line of text.split("\n")) {
-    const lineEnd = offset + line.length;
-    let { depth, body } = unquoted(line, open?.depth ?? Infinity);
-    if (open !== undefined && depth < open.depth) {
-      close(open, offset - 1);
-      ({ depth, body } = unquoted(line, Infinity));
+  const tree = fromMarkdown(text, {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  });
+  visitParents(tree, (node, ancestors) => {
+    spansByType[node.type]?.push(nodeSpan(node));
+    if (node.type === "heading" && !ancestors.some((ancestor) => ancestor.type === "blockquote")) {
+      const [start, end] = nodeSpan(node);
+      headings.push({ offset: start, text: text.slice(start, end).trim() });
     }
-    if (depth > 0) {
-      quoted.push([offset, lineEnd]);
-    }
-    if (open?.kind === "raw") {
-      if (RAW_CLOSE.test(body)) {
-        close(open, lineEnd);
-      }
-    } else if (open?.kind === "fence") {
-      const run = body.match(FENCE_LINE);
-      const marks = run?.[1] ?? "";
-      if (
-        marks.charAt(0) === open.char &&
-        marks.length >= open.length &&
-        (run?.[2] ?? "").trim() === ""
-      ) {
-        close(open, lineEnd);
-      }
-    } else {
-      const run = body.match(FENCE_LINE);
-      const marks = run?.[1] ?? "";
-      if (run !== null && !(marks.startsWith("`") && (run[2] ?? "").includes("`"))) {
-        open = { kind: "fence", start: offset, depth, char: marks.charAt(0), length: marks.length };
-      } else if (depth === 0 && HEADING_LINE.test(body)) {
-        headings.push({ offset, text: body.trim() });
-      } else if (RAW_OPEN.test(body)) {
-        open = { kind: "raw", start: offset, depth };
-        if (RAW_CLOSE.test(body)) {
-          close(open, lineEnd);
-        }
-      }
-    }
-    offset = lineEnd + 1;
+  });
+  return { code, codeSpans, html, quoted, headings };
+}
+
+/** The span among `spans` holding offset `at`, if any. */
+function enclosing(spans: readonly MarkerSpan[], at: number): MarkerSpan | undefined {
+  return spans.find(([start, stop]) => start <= at && at < stop);
+}
+
+/** What the marker at `at` is content of, or undefined for one that is a block of its own. A marker is its own
+ * HTML node (a comment block, or inline HTML); inside any other node it is that node's content. Two markers on one
+ * line share the BEGIN marker's comment block, at `beginAt`. */
+function markerInside(
+  scan: MarkdownScan,
+  text: string,
+  at: number,
+  beginAt: number,
+): string | undefined {
+  if (enclosing(scan.code, at) !== undefined) {
+    return "a code block";
   }
-  if (open !== undefined) {
-    close(open, text.length);
+  if (enclosing(scan.codeSpans, at) !== undefined) {
+    return "a code span";
   }
-  return { fenced, raw, quoted, headings };
+  /** Whether the marker at `markerAt` opens `node`, nothing but indentation before it. */
+  const opens = (node: MarkerSpan, markerAt: number): boolean =>
+    node[0] <= markerAt && text.slice(node[0], markerAt).trim() === "";
+  const html = enclosing(scan.html, at);
+  if (html !== undefined && !opens(html, at) && !opens(html, beginAt)) {
+    return "a raw HTML block";
+  }
+  if (enclosing(scan.quoted, at) !== undefined) {
+    return "a blockquote";
+  }
+  return undefined;
 }
 
 function assertMarkdownPlacement(
   text: string,
-  spec: RegionSpec,
+  name: string,
   placement: Exclude<RegionPlacement, { kind: "under-key" }>,
   begin: MarkerSpan,
   end: MarkerSpan,
   path: string,
 ): void {
   const scan = scanMarkdown(text);
-  const inside = (spans: readonly MarkerSpan[], at: number): boolean =>
-    spans.some(([start, stop]) => start <= at && at < stop);
-  for (const [marker, at] of [
-    ["BEGIN", begin[0]],
-    ["END", end[0]],
-  ] as const) {
-    // Four columns of indentation (a tab counts as four) open an indented code block.
-    const line = unquoted(text.slice(text.lastIndexOf("\n", at - 1) + 1, at), Infinity).body;
-    const indent = line.match(/^[ \t]*/)?.[0] ?? "";
-    if (indent.includes("\t") || indent.length >= 4) {
-      throw new Error(
-        `the ${spec.name} region's ${marker} marker sits on a line indented as code in ${path}`,
-      );
-    }
-    if (inside(scan.fenced, at)) {
-      throw new Error(`the ${spec.name} region sits inside a fenced code block in ${path}`);
-    }
-    if (inside(scan.raw, at)) {
-      throw new Error(`the ${spec.name} region sits inside a raw HTML block in ${path}`);
-    }
-    if (inside(scan.quoted, at)) {
-      throw new Error(`the ${spec.name} region sits inside a blockquote in ${path}`);
+  for (const at of [begin[0], end[0]]) {
+    const inside = markerInside(scan, text, at, begin[0]);
+    if (inside !== undefined) {
+      throw new Error(`the ${name} region sits inside ${inside} in ${path}`);
     }
   }
   if (placement.kind === "tail") {
     if (text.slice(end[1]).trim() !== "") {
-      throw new Error(`the ${spec.name} region must close ${path}`);
+      throw new Error(`the ${name} region must close ${path}`);
     }
     return;
   }
@@ -295,7 +324,7 @@ function assertMarkdownPlacement(
       const found =
         actual === undefined ? "no heading precedes" : `"${actual}" is the heading above`;
       throw new Error(
-        `the ${spec.name} region must sit under "${placement.heading}" in ${path}; ${found} its ${marker} marker`,
+        `the ${name} region must sit under "${placement.heading}" in ${path}; ${found} its ${marker} marker`,
       );
     }
   }
@@ -303,7 +332,7 @@ function assertMarkdownPlacement(
 
 function assertYamlPlacement(
   text: string,
-  spec: RegionSpec,
+  name: string,
   key: string,
   begin: MarkerSpan,
   end: MarkerSpan,
@@ -318,84 +347,83 @@ function assertYamlPlacement(
         ? "nothing precedes its BEGIN marker"
         : `"${above.trim()}" precedes its BEGIN marker`;
     throw new Error(
-      `the ${spec.name} region must sit directly under the "${key}:" mapping in ${path}; ${found}`,
+      `the ${name} region must sit directly under the "${key}:" mapping in ${path}; ${found}`,
     );
   }
   // The END marker's own line holds only trailing blanks past the span, so the search skips it.
   const below = text.slice(end[1]).split("\n").slice(1).find(content);
   if (below !== undefined && /^\s/.test(below)) {
     throw new Error(
-      `the ${spec.name} region must end the "${key}:" mapping in ${path}; "${below.trim()}" follows its END marker`,
+      `the ${name} region must end the "${key}:" mapping in ${path}; "${below.trim()}" follows its END marker`,
     );
   }
 }
 
 /**
- * Throw unless region `spec.name` sits where `spec.placement` says and encloses only a body
- * `spec.body` matches; a relocated marker would otherwise regenerate cleanly while the page
- * reads wrong, or erase the authored text it came to enclose. `path` picks the marker syntax.
+ * Throw unless `region`'s markers pair up and sit where its placement says: a relocated marker would
+ * otherwise regenerate cleanly while the page reads wrong. `path` picks the marker syntax and is
+ * named in every refusal. The spans are returned for the enclosed-marker check.
  */
-export function assertRegionPlacement(text: string, spec: RegionSpec, path: string): void {
-  if (/[gy]/.test(spec.body.flags)) {
-    throw new Error(
-      `the ${spec.name} region's body shape carries the stateful "${spec.body.flags}" flags; test() would alternate between calls`,
-    );
-  }
+export function assertRegionPlacement(
+  text: string,
+  region: GeneratedRegion,
+  path: string,
+): { begin: MarkerSpan; end: MarkerSpan } {
   const syntax = markerSyntaxFor(path);
-  const { begin, end } = regionBounds(text, spec.name, syntax);
-  if (spec.placement.kind === "under-key") {
+  const pair = markerPair(text, region.name, syntax);
+  if (typeof pair === "string") {
+    throw new Error(`${path}: ${pair}`);
+  }
+  const { begin, end } = pair;
+  if (region.placement.kind === "under-key") {
     if (syntax !== "yaml") {
       throw new Error(
-        `the ${spec.name} region declares a YAML parent key, but ${path} uses ${syntax} markers`,
+        `the ${region.name} region declares a YAML parent key, but ${path} uses ${syntax} markers`,
       );
     }
-    assertYamlPlacement(text, spec, spec.placement.key, begin, end, path);
+    assertYamlPlacement(text, region.name, region.placement.key, begin, end, path);
   } else {
     if (syntax !== "html") {
       throw new Error(
-        `the ${spec.name} region declares a markdown placement, but ${path} uses ${syntax} markers`,
+        `the ${region.name} region declares a markdown placement, but ${path} uses ${syntax} markers`,
       );
     }
-    assertMarkdownPlacement(text, spec, spec.placement, begin, end, path);
+    assertMarkdownPlacement(text, region.name, region.placement, begin, end, path);
   }
-  if (!spec.body.test(text.slice(begin[1], end[0]))) {
-    throw new Error(
-      `the ${spec.name} region in ${path} encloses content the generator would not write; move its marker back`,
-    );
-  }
-}
-
-/** A generated region with the renderer that writes its body: the exact text between the markers. */
-export interface GeneratedRegion extends RegionSpec {
-  readonly render: () => string;
+  return pair;
 }
 
 /**
- * `text` with every region in `regions` checked for placement first, then its body re-rendered;
- * a rendering its own shape rejects fails here rather than on the next run. `path` picks the
- * marker syntax.
+ * `text` with every region in `regions` checked first (markers paired and placed, and no marker of any
+ * region, this generator's or another's, between them), then its body overwritten with the rendered
+ * one. `path` picks the marker syntax.
  */
 export function regenerateRegions(
   text: string,
   regions: readonly GeneratedRegion[],
   path: string,
 ): string {
+  const syntax = markerSyntaxFor(path);
   const names = new Set<string>();
   for (const region of regions) {
     if (names.has(region.name)) {
       throw new Error(`the ${region.name} region of ${path} is declared twice`);
     }
     names.add(region.name);
-    assertRegionPlacement(text, region, path);
-  }
-  const syntax = markerSyntaxFor(path);
-  return regions.reduce((current, region) => {
-    const body = region.render();
-    if (!region.body.test(body)) {
+    const { begin, end } = assertRegionPlacement(text, region, path);
+    const inner = [
+      ...markerSpans(text, "BEGIN", REGION_NAME_CLASS, syntax),
+      ...markerSpans(text, "END", REGION_NAME_CLASS, syntax),
+    ].find(([start]) => begin[1] <= start && start < end[0]);
+    if (inner !== undefined) {
+      const other = MARKED_NAME.exec(text.slice(...inner))?.[1];
       throw new Error(
-        `the ${region.name} region's renderer wrote a body its own shape rejects: ${JSON.stringify(body)}`,
+        `${path}: the ${region.name} region encloses a marker of the ${other} region, which regenerating would erase; move the markers apart, so each region encloses only its own body`,
       );
     }
-    return replaceRegion(current, region.name, body, syntax);
-  }, text);
+  }
+  return regions.reduce(
+    (current, region) => replaceRegion(current, region.name, region.render(), syntax),
+    text,
+  );
 }

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { GitHubClient } from "../../../src/github/api.js";
-import type { SectionInput } from "../../../src/sections/contract/module.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import { planContext } from "../../../src/sections/contract/plan.js";
 import { pagesSection } from "../../../src/sections/pages/index.js";
-import { MockApi } from "../../mock-api.js";
+import { MockApi, withListing } from "../../mock-api.js";
 import { provePlanIdempotent } from "../plan-idempotence.js";
 import { REPO, unwrap } from "../section-run.js";
 import { validatedInput } from "../validated-input.js";
@@ -13,7 +13,7 @@ const GET = "GET /repos/o/r/pages";
 /** A stateful fake of the Pages API, so a plan over executed state sees the converged site. */
 function liveRepo(site: Record<string, unknown> | null): GitHubClient & { writes: string[] } {
   let live = site;
-  return {
+  return withListing({
     writes: [],
     async tryRequest(method, path, payload) {
       if (method === "GET") {
@@ -32,7 +32,7 @@ function liveRepo(site: Record<string, unknown> | null): GitHubClient & { writes
     async tryGraphql() {
       throw new Error("the pages section issues no GraphQL");
     },
-  };
+  });
 }
 
 describe("pages shape", () => {
@@ -156,6 +156,29 @@ describe("pages", () => {
     expect(api.calls.map((c) => `${c.method} ${c.path}`)).toEqual([GET]);
   });
 
+  test.each([
+    ["https_enforced", { https_enforced: true }],
+    ["cname", { cname: "docs.example.com" }],
+    ["public", { public: false }],
+  ] as const)(
+    "no live site and only %s declared: the create requires build_type or source, so the plan is drift naming the fix and no operation",
+    async (_key, declared) => {
+      // Without this, the plan carries a create whose body is {}, which GitHub rejects, and then an update of a site that does not exist.
+      const api = new MockApi({}); // GET /pages 404s
+      expect(await plan(api, declared)).toEqual({
+        ops: [],
+        notes: [
+          "pages: GitHub reports no Pages site. A fine-grained token missing the Pages permission gets the same answer; if this repo does have a Pages site, grant the token Pages read and write",
+        ],
+        drift: [
+          "pages: declared in the settings file but GitHub Pages is not enabled on the repo, and GitHub enables a site only from build_type or source, " +
+            "so apply changes nothing - declare build_type or source to enable the site, or remove the pages section",
+        ],
+      });
+      expect(api.calls.map((c) => `${c.method} ${c.path}`)).toEqual([GET]);
+    },
+  );
+
   test("a live site is updated in place only where it diverges", async () => {
     const api = new MockApi({ [GET]: { data: { build_type: "legacy", cname: null } } });
     const result = await plan(api, { build_type: "workflow" });
@@ -195,17 +218,6 @@ describe("pages", () => {
     const api = new MockApi({ [GET]: { data: {} } });
     const result = await plan(api, { source: { branch: "main" } });
     expect(result.ops[0]?.payload).toEqual({ source: { branch: "main", path: "/" } });
-  });
-
-  test("an empty pages mapping is a note, not an empty PUT", async () => {
-    const api = new MockApi({ [GET]: { data: {} } });
-    expect(await plan(api, {})).toEqual({
-      ops: [],
-      notes: [
-        "pages: declared as an empty mapping, which configures nothing (the update endpoint rejects an empty body). Declare at least one field, use pages: null to disable the site, or remove the section",
-      ],
-      drift: [],
-    });
   });
 
   test("a passthrough key named like a prototype member still reaches the second PUT", async () => {

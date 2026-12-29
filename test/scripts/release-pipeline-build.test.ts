@@ -14,7 +14,7 @@ import {
   packageRelease,
   pruneBuildTags,
   retagMajor,
-} from "../../.github/scripts/release-pipeline.js";
+} from "../../.github/scripts/release-pipeline/tags.js";
 import {
   buildTagOf,
   buildTags,
@@ -36,6 +36,7 @@ import {
   manifestJson,
   moveOf,
   originHolds,
+  originHooks,
   PERMANENT,
   PLANTED_PACKAGES,
   packagedOf,
@@ -44,20 +45,22 @@ import {
   plantCommitIn,
   positionOf,
   pushGreenCommit,
+  pushMarker,
   remoteRef,
   rivalPackage,
   seedFixture,
   shallowClone,
-  subcommand,
   withPushPlans,
   write,
   writeBuild,
 } from "./release-pipeline-fixture.js";
+import { runStep } from "./step-fixture.js";
 
 // Dozens of git spawns per test time out bun's 5s default under parallel machine load.
 setDefaultTimeout(60_000);
 installReleasePipelineFixture();
 
+/** The run URL packageCommit stamps on what it mints. */
 const RUN_URL = "https://example.invalid/actions/runs/7";
 
 /** A run's result with latest's reason left out: the pointer's sha and whether it moved are what the run did. */
@@ -607,6 +610,7 @@ describe("packageCommit", () => {
     write(later, "package.json", manifestJson("2.1.1"));
     const laterMerge = commitAll(later, "chore(main): release 2.1.1 (#44)");
     git(later, "push", "--quiet", "origin", "HEAD:refs/heads/main");
+    pushMarker(later, "2.1.1", laterMerge);
     writeBuild(later, "packaged-bundle-bytes-2\n");
     const laterPackaged = packageCommit({ cwd: later, sourceSha: laterMerge }).commit;
     const greens: { dir: string; sha: string }[] = [];
@@ -689,7 +693,7 @@ describe("packageCommit", () => {
     expect(git(fx.origin, "rev-parse", "refs/tags/v2^{}")).toBe(remintedSha);
   });
 
-  test("a legacy latest on the retired build chain is replaced, and the chain is never touched", async () => {
+  test("a legacy latest on the retired build chain is replaced, and the chain is never touched", () => {
     const fx = seedFixture();
     // The chain as the pipeline left it: a root packaging the seed with a Source trailer, its child packaging the
     // merge commit, build at the child and latest on it.
@@ -719,8 +723,10 @@ describe("packageCommit", () => {
       `${tip.sha}:${LATEST}`,
     );
     const ref = buildTagOf(fx, fx.mergeSha);
-    const run = await subcommand(
+    const run = runStep(
+      "release-pipeline",
       fx.work,
+      join(fx.root, "runner-temp"),
       { GITHUB_SHA: fx.mergeSha, RUN_URL: undefined },
       "package-commit",
     );
@@ -730,6 +736,7 @@ describe("packageCommit", () => {
       stdout: "",
       stderr: `${ref}: created at ${packaged}; no build tag beyond the window; ${LATEST}: moved to ${packaged} from ${tip.sha}`,
       status: 0,
+      outputs: [],
     });
     expect(latestTag(fx)).toBe(packaged);
     expect(git(fx.origin, "rev-parse", "refs/heads/build")).toBe(tip.sha);
@@ -868,6 +875,50 @@ describe("pruneBuildTags", () => {
     expect(deleted).toEqual([second, first]);
     expect(pushes).toEqual([deleteOf(second, first)]);
     expect(buildTags(fx).sort()).toEqual(refs.slice(2).sort());
+  });
+
+  test("a rival deleting every candidate inside the delete push, after the push read origin and before origin locks the refs, gets the push refused, and the prune succeeds on its postcondition: the tags it named are gone", () => {
+    const fx = seedFixture();
+    const { refs, first, second } = plantWindow(fx);
+    // The marker proves the rival ran inside the push; the next test pins that git refuses a ref it lost that way.
+    const marker = join(fx.root, "rival-deleted-inside");
+    originHooks(fx, {
+      "pre-receive": `git update-ref -d ${first} && git update-ref -d ${second} && : > "${marker}"\n`,
+    });
+    let deleted: string[] | undefined;
+    const pushes = withPushPlans(fx, [], () => {
+      deleted = pruneBuildTags(fx.work);
+    });
+    expect(existsSync(marker)).toBe(true);
+    expect(deleted).toEqual([second, first]);
+    expect(pushes).toEqual([deleteOf(second, first)]);
+    expect(buildTags(fx).sort()).toEqual(refs.slice(2).sort());
+  });
+
+  test("a refused delete push that leaves one candidate on origin fails with git's own words, though a rival took the other inside it: the postcondition is every tag gone, not some", () => {
+    const fx = seedFixture();
+    const { refs, first, second } = plantWindow(fx);
+    originHooks(fx, {
+      "pre-receive": `git update-ref -d ${second}\n`,
+      update: `test "$1" != ${first}\n`,
+    });
+    let error: unknown;
+    const pushes = withPushPlans(fx, [], () => {
+      try {
+        pruneBuildTags(fx.work);
+      } catch (thrown) {
+        error = thrown;
+      }
+    });
+    expect(pushes).toEqual([deleteOf(second, first)]);
+    const message = error instanceof Error ? error.message : "";
+    expect(message).toStartWith(`git push origin :${second} :${first} failed: `);
+    // git's reason for the ref the rival took has changed across versions; that it rejected the ref has not.
+    expect(message).toContain(` ! [remote rejected] ${second.replace("refs/tags/", "")} (`);
+    expect(message).toContain(
+      ` ! [remote rejected] ${first.replace("refs/tags/", "")} (hook declined)`,
+    );
+    expect(buildTags(fx).sort()).toEqual(refs.filter((ref) => ref !== second).sort());
   });
 
   test("a ref under build/ this pipeline would not name stops the prune", () => {

@@ -3,7 +3,8 @@
 import { ok } from "neverthrow";
 import { z } from "zod";
 import type { EndpointDecl } from "../contract/endpoints.js";
-import { exactName, listSection } from "../shared/list-section.js";
+import { exactName } from "../shared/list/decl.js";
+import { listSection } from "../shared/list/section.js";
 import { AutolinkConfig } from "./schema.js";
 
 const LiveAutolink = z.looseObject({
@@ -76,5 +77,6 @@ export const autolinksSection = listSection({
       ),
   },
   replaces: false,
+  reported: { id: true, updated_at: true },
   prose: { undeclaredAction: "DELETE it" },
 });

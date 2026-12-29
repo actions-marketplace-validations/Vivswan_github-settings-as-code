@@ -5,7 +5,10 @@ import { SectionSelection } from "../../../src/engine/section-selection.js";
 import { snapshotRepository } from "../../../src/engine/snapshot.js";
 import type { GitHubClient } from "../../../src/github/api.js";
 import { MISSING_BRANCH } from "../../../src/sections/branches/endpoints.js";
-import type { ExplicitKeys, RestCarriedKey } from "../../../src/sections/branches/graphql-rules.js";
+import type {
+  ExplicitKeys,
+  RestCarriedKey,
+} from "../../../src/sections/branches/graphql-vocabulary.js";
 import {
   branchesSection,
   type ClassifiedEntry,
@@ -14,6 +17,7 @@ import {
 } from "../../../src/sections/branches/index.js";
 import { NULLABLE_CONTROLS } from "../../../src/sections/branches/keys.js";
 import type { BranchProtectionConfig } from "../../../src/sections/branches/schema.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import {
   endpointMethod,
   endpointPath,
@@ -21,7 +25,6 @@ import {
   pathSegments,
 } from "../../../src/sections/contract/endpoints.js";
 import type { SectionFailure } from "../../../src/sections/contract/errors.js";
-import type { SectionInput } from "../../../src/sections/contract/module.js";
 import {
   type PlannedOp,
   planContext,
@@ -32,8 +35,8 @@ import type { MustBeNever } from "../../../src/types.js";
 import { buildState, completeRule, type LiveState, ruleWireNode } from "../../e2e/mock/state.js";
 import type { Json } from "../../e2e/mock/support.js";
 import { captureIo } from "../../io/capture.js";
-import { MockApi } from "../../mock-api.js";
-import { registryFake } from "../fragment-fake.js";
+import { MockApi, withListing } from "../../mock-api.js";
+import { graphqlErrorStatus, registryFake } from "../fragment-fake.js";
 import { provePlanIdempotent } from "../plan-idempotence.js";
 import { failureOf, REPO, unwrap } from "../section-run.js";
 import { proveSnapshotRoundTrip } from "../snapshot-roundtrip.js";
@@ -43,6 +46,7 @@ import { branchesMockGraphqlHandlers, branchesMockHandlers, wildcardMatches } fr
 /** The bare-list form of the section's value; the tests never hand plan() the `{_layering, entries}` wrapper. */
 type Desired = Extract<SectionInput<"branches">, readonly unknown[]>;
 
+/** The section's plan over the bare list, failures unwrapped. */
 const plan = async (api: GitHubClient, desired: Desired) =>
   unwrap(
     await branchesSection.plan(
@@ -74,7 +78,7 @@ function liveRepo(live: LiveState): GitHubClient & { writes: Recorded[] } {
   const state = buildState(live, "org");
   const endpoints = allEndpoints([branchesSection]);
   const graphqlOps = allGraphqlOps([branchesSection]);
-  return {
+  return withListing({
     writes: [],
     async tryRequest(method, path, payload) {
       const match = Object.entries(endpoints).find(
@@ -131,7 +135,7 @@ function liveRepo(live: LiveState): GitHubClient & { writes: Recorded[] } {
         const types = [...new Set(result.errors.map((e) => e.type))].sort();
         return {
           error: {
-            status: types.includes("FORBIDDEN") ? 403 : types.includes("NOT_FOUND") ? 404 : 422,
+            status: graphqlErrorStatus(types),
             message: result.errors.map((e) => e.message).join("; "),
             body: JSON.stringify(result.errors),
             graphqlTypes: types,
@@ -140,7 +144,7 @@ function liveRepo(live: LiveState): GitHubClient & { writes: Recorded[] } {
       }
       return { data: result.data };
     },
-  };
+  });
 }
 
 /** A rules-query response over the given nodes, MockApi-route shaped. */
@@ -167,9 +171,15 @@ function ruleNode(
   };
 }
 
+/** The protection GET of main. */
 const PROTECTION = "GET /repos/o/r/branches/main/protection";
+
+/** The branch probe: a 404 on the protection GET reads as "unprotected" only when the branch exists. */
 const PROBE = "GET /repos/o/r/branches/main";
+
+/** The route params of every operation on main. */
 const MAIN = { branch: "main" };
+
 /** The classic PUT body for `{enforce_admins: true}`: the omitted core keys null-filled. */
 const NULL_FILLED = {
   enforce_admins: true,
@@ -177,9 +187,10 @@ const NULL_FILLED = {
   required_pull_request_reviews: null,
   restrictions: null,
 };
+
 /** The whole failure for a user actor whose GraphQL lookup answers `user: null`. */
 const GHOST_ACTOR_ERROR =
-  'branches: force_push_bypassers actor "ghost": the GraphQL lookup succeeded but returned no node id, so the allowance cannot be applied; re-run the workflow, and report this if it persists';
+  'branches: force_push_bypassers actor "ghost": the GraphQL lookup succeeded but returned no node id, so the allowance cannot be applied; re-run, and report this if it persists';
 
 describe("branches", () => {
   const declared: Desired = [{ name: "main", protection: { enforce_admins: true } }];
@@ -214,9 +225,8 @@ describe("branches", () => {
     const { status, message, advice } = MISSING_BRANCH;
     // The unrouted protection GET 404s; a Contents-granted probe answers GitHub's missing-branch body.
     const probed = new MockApi({ [PROBE]: { error: { status, message, body: "" } } });
-    await expect(plan(probed, declared)).rejects.toThrow(
-      new Error(`branches: branches[main]: ${advice}`),
-    );
+    // The engine prefixes the section key once, so the section's own line leads with the entry alone.
+    await expect(plan(probed, declared)).rejects.toThrow(new Error(`branches[main]: ${advice}`));
     expect(probed.mutations()).toHaveLength(0);
     // A denied probe is a concealed 404, so the PUT is planned and GitHub answers it with the same body: a
     // hard failure under every on-missing-permission policy, never a denial carrying grant advice.
@@ -778,6 +788,40 @@ describe("branches", () => {
     expect(changes).toEqual(['applied protection to "main"']);
     expect(second).toEqual({ ops: [], notes: [], drift: [] });
   });
+
+  test("null on the two controls whose PUT spelling of off it is reads as off: clean against GitHub's {enabled: false}, and a control that is on diffs as false", async () => {
+    // GitHub's GET serves an off control as {enabled: false}; compared as "empty", a declared null drifted against it on every run.
+    const nullAsOff: Desired = [
+      { name: "main", protection: { enforce_admins: null, allow_force_pushes: null } },
+    ];
+    const off = new MockApi({
+      [PROTECTION]: {
+        data: { enforce_admins: { enabled: false }, allow_force_pushes: { enabled: false } },
+      },
+    });
+    expect(await plan(off, nullAsOff)).toEqual({ ops: [], notes: [], drift: [] });
+    const on = new MockApi({
+      [PROTECTION]: {
+        data: { enforce_admins: { enabled: true }, allow_force_pushes: { enabled: false } },
+      },
+    });
+    expect((await plan(on, nullAsOff)).ops).toEqual([
+      {
+        role: "putProtection",
+        params: MAIN,
+        payload: {
+          enforce_admins: false,
+          allow_force_pushes: false,
+          required_status_checks: null,
+          required_pull_request_reviews: null,
+          restrictions: null,
+        },
+        describe: 'replacing protection for branch "main"',
+        drift: ["branches[main].protection.enforce_admins: false != true"],
+        change: 'applied protection to "main"',
+      },
+    ]);
+  });
 });
 
 /** A required-deployment list naming an environment no live state seeds. */
@@ -1161,6 +1205,10 @@ describe("branches GraphQL-routed keys", () => {
       notes: [],
       landed: 0,
       failure: { kind: "live-shape", message: GHOST_ACTOR_ERROR },
+      unattempted: [
+        'replacing protection for branch "dev"',
+        'setting the GraphQL-only protection fields of branch "dev"',
+      ],
     });
     expect(api.mutations()).toHaveLength(0);
   });
@@ -1331,6 +1379,39 @@ describe("branches wildcard entries", () => {
     await plan(api, [{ name: "main", protection: { enforce_admins: true } }]);
     expect(api.calls.filter((c) => c.method === "GRAPHQL")).toHaveLength(0);
   });
+
+  test("null on enforce_admins or allow_force_pushes turns a wildcard rule's control off: the mutation sends false, and the re-plan over the applied rule is empty", async () => {
+    // The rule's twins are non-null Booleans: a null sent as the off value read back as no boolean at all and failed the next rules read.
+    const api = liveRepo({
+      branch_protection_rules: [
+        { pattern: "release/*", isAdminEnforced: true, allowsForcePushes: true },
+      ],
+    });
+    const { first, second, changes } = await provePlanIdempotent(branchesSection, api, [
+      { name: "release/*", protection: { enforce_admins: null, allow_force_pushes: null } },
+    ]);
+    expect(first.ops.map((op) => op.drift)).toEqual([
+      [
+        "branches[release/*].protection.enforce_admins: false != true",
+        "branches[release/*].protection.allow_force_pushes: false != true",
+      ],
+    ]);
+    expect(api.writes).toEqual([
+      {
+        method: "GRAPHQL",
+        path: "UpdateBranchProtectionRule",
+        payload: {
+          input: {
+            branchProtectionRuleId: expect.any(String),
+            isAdminEnforced: false,
+            allowsForcePushes: false,
+          },
+        },
+      },
+    ]);
+    expect(changes).toEqual(['updated protection rule "release/*"']);
+    expect(second).toEqual({ ops: [], notes: [], drift: [] });
+  });
 });
 
 describe("branches plan contract", () => {
@@ -1417,13 +1498,13 @@ describe("branches plan contract", () => {
     // Compile-time only.
     const ctx = planContext(branchesSection, new MockApi({}), REPO);
     // @ts-expect-error a write role is not a read: the port has no `putProtection`
-    ctx.read.putProtection;
+    void ctx.read.putProtection;
     // @ts-expect-error nor a GraphQL mutation
-    ctx.read.updateRule;
+    void ctx.read.updateRule;
     // @ts-expect-error nor the raw client
-    ctx.api;
+    void ctx.api;
     // @ts-expect-error an "absent" primary read offers no must-succeed call
-    ctx.read.getProtection.call;
+    void ctx.read.getProtection.call;
   });
 
   test("a planned operation can only name a declared write role, with the facets its route demands", () => {
@@ -1491,7 +1572,8 @@ describe("branches plan contract", () => {
   });
 
   test("the routed-keys coverage tripwire is not vacuous: a tuple that forgets a key fails it", () => {
-    // Compile-time only. graphql-rules.ts pins that the explicit schema keys minus the routed, REST-carried, and signatures keys are
+    // Compile-time only. graphql-vocabulary.ts pins that the explicit schema keys minus the routed,
+    // REST-carried, and signatures keys are
     // never; this is the negative control showing the key alias still yields keys, so a mutation that empties it cannot pass silently.
     type _Short = MustBeNever<
       // @ts-expect-error a tuple that forgot required_deployments leaves that schema key uncovered
@@ -2002,6 +2084,7 @@ describe("branches snapshot", () => {
         key: "branches",
         status: "skipped",
         detail: [expect.stringContaining('To fix, grant "Administration"')],
+        httpStatus: 404,
       },
     ]);
     expect(

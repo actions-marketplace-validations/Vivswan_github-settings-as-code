@@ -37,14 +37,14 @@ jobs:
         repo: ${{ fromJSON(needs.plan.outputs.repos) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+      - uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           mode: render
           settings-file: |
             .github/settings/baseline.yml
             .github/repos/${{ matrix.repo }}.yml
           rendered-file: merged/${{ matrix.repo }}.yml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: merged-${{ matrix.repo }}
           path: merged/${{ matrix.repo }}.yml
@@ -54,14 +54,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: merged-*
           merge-multiple: true
           path: merged
       - id: plan
         continue-on-error: true
-        uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+        uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           token: ${{ secrets.FLEET_READ_TOKEN }}
           mode: check
@@ -84,4 +84,8 @@ How to read it:
 - A file named `payments.yml` in the merged directory targets `acme/payments` under the admin repository's owner; the [multi-repo guide](../operate/multi-repo.md) covers the naming.
 - `.github/repos/` is flat here: `find -maxdepth 1` reads only its top level, and a file's bare name is the repository. A repository of another owner needs the `<owner>/<name>.yml` form the multi-repo guide describes, carried through to `rendered-file`.
 
-Adding a repository is adding its file under `.github/repos/`; the `plan` job reads the directory, so no list is maintained by hand. The `render` matrix runs one job per file, and a matrix runs at most 256 jobs; past that, split the directory by cohort into copies of this workflow, each filtered on its folder and commenting on its own. The [layering guide](../operate/layering.md) owns what the fold does to each layer.
+Adding a repository is adding its file under `.github/repos/`; the `plan` job reads the directory, so no list is maintained by hand.
+
+The `render` matrix runs one job per file, and a matrix runs at most 256 jobs. Past that, split the directory by cohort into copies of this workflow, each filtered on its folder and commenting on its own.
+
+The [layering guide](../operate/layering.md) owns what the fold does to each layer.

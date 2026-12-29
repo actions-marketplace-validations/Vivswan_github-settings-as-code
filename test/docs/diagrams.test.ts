@@ -8,11 +8,15 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseSync } from "oxc-parser";
+import { visitParents } from "unist-util-visit-parents";
 import { ROOT } from "../root.js";
-import { fencedBlocks } from "./markdown.js";
+import { withTempDir } from "../temp-dir.js";
+import { type CodeFence, codeFences, markdownTree } from "./markdown.js";
 
+/** The tree whose every page is under test. */
 const DOCS = join(ROOT, "docs");
 
 /** The URL prefix docs/ pages use to reach a repository file (relative links may not leave docs/). */
@@ -20,21 +24,27 @@ export const REPO_FILE_URL = "https://github.com/Vivswan/github-settings-as-code
 
 /** A repo-relative path as a label token spells it: a known top-level directory, then segments. */
 const PATH_TOKEN = /^(?:src|test|docs|lib|\.github)\/[\w./-]*$/;
+
+/** An exported symbol as a label token spells it: an identifier, with `()` allowed after a function's. */
 const SYMBOL_TOKEN = /^[A-Za-z_]\w*(?:\(\))?$/;
 
-/** Whether `file` exports `name` at its top level, under any declaration keyword. */
+/** Whether `file` exports `name`: a declaration, an `export { }` list, or a re-export, as the parser's export record lists them. */
 function exportsSymbol(file: string, name: string): boolean {
-  const text = readFileSync(file, "utf8");
-  return new RegExp(
-    String.raw`^export\s+(?:async\s+)?(?:function|const|let|class|interface|type|enum)\s+${name}\b`,
-    "m",
-  ).test(text);
+  const { module, errors } = parseSync(file, readFileSync(file, "utf8"));
+  if (errors.length > 0) {
+    // A file the parser gave up on has an incomplete export record, which would read as "exports no such name".
+    throw new Error(`${file} does not parse: ${errors.map((error) => error.message).join("; ")}`);
+  }
+  return module.staticExports.some((statement) =>
+    statement.entries.some((entry) => entry.exportName.name === name),
+  );
 }
 
 const NODE_DEFINITION = /(?<![\w"-])([A-Za-z_][\w-]*)([[({>]+)(?![-|])/g;
 
 /**
- * A mermaid block's node labels, standalone or inline on an edge line; an unquoted label is invisible to the pins, so it is reported instead of read.
+ * A mermaid block's node labels, standalone or inline on an edge line; an unquoted label is invisible to the pins,
+ * so it is reported instead of read.
  */
 function nodeLabels(mermaid: string): { labels: string[]; problems: string[] } {
   const labels: string[] = [];
@@ -67,6 +77,46 @@ function nodeLabels(mermaid: string): { labels: string[]; problems: string[] } {
   return { labels, problems };
 }
 
+/** A segment's code reading: the path it opens with, or the one an earlier segment bound, and the symbols after it; null for a caption. */
+function codeSegment(
+  tokens: readonly string[],
+  bound: string | undefined,
+): { path: string; symbols: readonly string[] } | null {
+  const [head] = tokens;
+  if (head !== undefined && PATH_TOKEN.test(head)) {
+    return { path: head, symbols: tokens.slice(1) };
+  }
+  if (bound === undefined) {
+    return null;
+  }
+  return { path: bound, symbols: tokens };
+}
+
+/** The problems of the symbols a segment lists after `path`, whose file exists at `file`. */
+function symbolProblems(
+  label: string,
+  path: string,
+  file: string,
+  symbols: readonly string[],
+): string[] {
+  const problems: string[] = [];
+  for (const symbol of symbols) {
+    if (!SYMBOL_TOKEN.test(symbol)) {
+      problems.push(
+        `"${label}": "${symbol}" is neither a symbol nor a path; after a path, a label lists only exported symbols`,
+      );
+      continue;
+    }
+    const name = symbol.replace(/\(\)$/, "");
+    if (path.endsWith("/")) {
+      problems.push(`"${label}": ${path} is a directory, so it exports no ${name}`);
+    } else if (!exportsSymbol(file, name)) {
+      problems.push(`"${label}": ${path} exports no ${name}`);
+    }
+  }
+  return problems;
+}
+
 export function labelProblems(label: string, root: string): string[] {
   const problems: string[] = [];
   const missing = new Set<string>();
@@ -76,16 +126,8 @@ export function labelProblems(label: string, root: string): string[] {
       .trim()
       .split(/[\s,]+/)
       .filter((token) => token !== "");
-    const [head] = tokens;
-    let path: string;
-    let symbols: string[];
-    if (head !== undefined && PATH_TOKEN.test(head)) {
-      path = head;
-      symbols = tokens.slice(1);
-    } else if (bound !== undefined) {
-      path = bound;
-      symbols = tokens;
-    } else {
+    const code = codeSegment(tokens, bound);
+    if (code === null) {
       if (segment.includes("/") || segment.includes("()")) {
         problems.push(
           `"${label}": "${segment.trim()}" looks like code but reads as a caption; a code segment starts with a src/, test/, docs/, lib/, or .github/ path`,
@@ -93,29 +135,16 @@ export function labelProblems(label: string, root: string): string[] {
       }
       continue;
     }
-    bound = path;
-    const file = join(root, path);
+    bound = code.path;
+    const file = join(root, code.path);
     if (!existsSync(file)) {
-      if (!missing.has(path)) {
-        missing.add(path);
-        problems.push(`"${label}": ${path} does not exist`);
+      if (!missing.has(code.path)) {
+        missing.add(code.path);
+        problems.push(`"${label}": ${code.path} does not exist`);
       }
       continue;
     }
-    for (const symbol of symbols) {
-      if (!SYMBOL_TOKEN.test(symbol)) {
-        problems.push(
-          `"${label}": "${symbol}" is neither a symbol nor a path; after a path, a label lists only exported symbols`,
-        );
-        continue;
-      }
-      const name = symbol.replace(/\(\)$/, "");
-      if (path.endsWith("/")) {
-        problems.push(`"${label}": ${path} is a directory, so it exports no ${name}`);
-      } else if (!exportsSymbol(file, name)) {
-        problems.push(`"${label}": ${path} exports no ${name}`);
-      }
-    }
+    problems.push(...symbolProblems(label, code.path, file, code.symbols));
   }
   return problems;
 }
@@ -136,44 +165,80 @@ function insideGeneratedRegion(lines: readonly string[], line: number): boolean 
   return open;
 }
 
-export function diagramProblems(markdown: string, root: string): string[] {
+/** A rendered "Demonstrated by:" paragraph: the line it opens on and the destinations it links. */
+interface Demonstration {
+  readonly line: number;
+  readonly links: readonly string[];
+}
+
+/** The headings' lines and the demonstration paragraphs of a page, read from its syntax tree: text inside a code block or an HTML comment is neither. */
+function pageLandmarks(markdown: string): { headings: number[]; demonstrations: Demonstration[] } {
+  const headings: number[] = [];
+  const demonstrations: Demonstration[] = [];
+  visitParents(markdownTree(markdown), (node) => {
+    const line = node.position?.start.line ?? 0;
+    if (node.type === "heading") {
+      headings.push(line);
+    }
+    if (node.type !== "paragraph") {
+      return;
+    }
+    const [lead] = node.children;
+    if (lead?.type === "text" && lead.value.startsWith("Demonstrated by:")) {
+      const links: string[] = [];
+      visitParents(node, "link", (link) => {
+        links.push(link.url);
+      });
+      demonstrations.push({ line, links });
+    }
+  });
+  return { headings, demonstrations };
+}
+
+/** The problems of the "Demonstrated by:" paragraph the concept diagram `fence` needs before the next heading. */
+function demonstrationProblems(
+  fence: CodeFence,
+  { headings, demonstrations }: ReturnType<typeof pageLandmarks>,
+  root: string,
+): string[] {
+  const nextHeading = headings.find((line) => line > fence.endLine) ?? Number.POSITIVE_INFINITY;
+  const demo = demonstrations.find(
+    (found) => found.line > fence.endLine && found.line < nextHeading,
+  );
+  if (demo === undefined) {
+    return [
+      `line ${fence.line}: the diagram has no "Demonstrated by:" line before the next heading`,
+    ];
+  }
+  if (demo.links.length === 0) {
+    return [`line ${fence.line}: the "Demonstrated by:" line links nothing`];
+  }
   const problems: string[] = [];
-  for (const block of fencedBlocks(markdown, "mermaid")) {
-    const nodes = nodeLabels(block);
+  for (const link of demo.links) {
+    if (!link.startsWith(REPO_FILE_URL)) {
+      problems.push(`line ${fence.line}: "${link}" is not a ${REPO_FILE_URL} link`);
+    } else if (!existsSync(join(root, link.slice(REPO_FILE_URL.length)))) {
+      problems.push(`line ${fence.line}: "${link}" names a file that does not exist`);
+    }
+  }
+  return problems;
+}
+
+export function diagramProblems(markdown: string, root: string): string[] {
+  const lines = markdown.split("\n");
+  const landmarks = pageLandmarks(markdown);
+  const problems: string[] = [];
+  for (const fence of codeFences(markdown)) {
+    if (fence.info !== "mermaid") {
+      continue;
+    }
+    const nodes = nodeLabels(fence.body);
     problems.push(...nodes.problems);
     for (const label of nodes.labels) {
       problems.push(...labelProblems(label, root));
     }
-  }
-  const lines = markdown.split("\n");
-  for (const [index, line] of lines.entries()) {
-    if (line !== "```mermaid" || insideGeneratedRegion(lines, index)) {
-      continue;
-    }
-    let close = lines.indexOf("```", index + 1);
-    if (close === -1) {
-      close = lines.length;
-    }
-    const after = lines.slice(close + 1);
-    const nextHeading = after.findIndex((text) => /^#{1,6}\s/.test(text));
-    const section = nextHeading === -1 ? after : after.slice(0, nextHeading);
-    const demo = section.find((text) => text.startsWith("Demonstrated by:"));
-    if (demo === undefined) {
-      problems.push(
-        `line ${index + 1}: the diagram has no "Demonstrated by:" line before the next heading`,
-      );
-      continue;
-    }
-    const links = [...demo.matchAll(/\]\(([^)]+)\)/g)].map((m) => m[1] ?? "");
-    if (links.length === 0) {
-      problems.push(`line ${index + 1}: the "Demonstrated by:" line links nothing`);
-    }
-    for (const link of links) {
-      if (!link.startsWith(REPO_FILE_URL)) {
-        problems.push(`line ${index + 1}: "${link}" is not a ${REPO_FILE_URL} link`);
-      } else if (!existsSync(join(root, link.slice(REPO_FILE_URL.length)))) {
-        problems.push(`line ${index + 1}: "${link}" names a file that does not exist`);
-      }
+    if (!insideGeneratedRegion(lines, fence.line - 1)) {
+      problems.push(...demonstrationProblems(fence, landmarks, root));
     }
   }
   return problems;
@@ -195,146 +260,205 @@ describe("diagram guard (mutation checks)", () => {
   const demo = `Demonstrated by: [x](${REPO_FILE_URL}test/engine/layers.test.ts).`;
   const page = (label: string, tail = demo): string =>
     `# T\n\n\`\`\`mermaid\nflowchart LR\n  a["${label}"]\n\`\`\`\n\n${tail}\n\n## Next\n`;
+  /** A flowchart whose body is `body` (one or more node definitions), followed by the demonstration line. */
+  const flowchart = (body: string): string =>
+    `# T\n\n\`\`\`mermaid\nflowchart LR\n  ${body}\n\`\`\`\n\n${demo}\n`;
+  const CAPTION_TAIL =
+    "looks like code but reads as a caption; a code segment starts with a src/, test/, docs/, lib/, or .github/ path";
+  const NEITHER_TAIL =
+    "is neither a symbol nor a path; after a path, a label lists only exported symbols";
 
-  test.each<[string, string]>([
+  // Every problem a page can raise, whole: the label (or the line) it names, then the message; an accepted page raises none.
+  test.each<[name: string, markdown: string, problems: string[]]>([
     [
       "a real path with its exported symbols",
-      "src/engine/layers.ts<br>standaloneView() mergeLayers()",
+      page("src/engine/layers.ts<br>standaloneView() mergeLayers()"),
+      [],
     ],
     [
       "a caption before the path, and symbols split across segments and commas",
-      "the fold<br>src/engine/layers.ts mergeLayers()<br>standaloneView(), Layer",
+      page("the fold<br>src/engine/layers.ts mergeLayers()<br>standaloneView(), Layer"),
+      [],
     ],
-  ])("accepts %s", (_case, label) => {
-    expect(diagramProblems(page(label), ROOT)).toEqual([]);
-  });
-
-  test("reads a node defined inline on an edge line", () => {
-    const markdown = `# T
-
-\`\`\`mermaid
-flowchart LR
-  a["x"] -->|label| b["src/engine/nowhere.ts<br>nothing()"]
-\`\`\`
-
-${demo}
-`;
-    expect(diagramProblems(markdown, ROOT)).toEqual([
-      '"src/engine/nowhere.ts<br>nothing()": src/engine/nowhere.ts does not exist',
-    ]);
-  });
-
-  test.each<[string, string, string[]]>([
-    ["a missing file", "src/engine/nowhere.ts<br>fold()", ["src/engine/nowhere.ts does not exist"]],
+    [
+      "a diagram inside a generated region, which needs no demonstration line",
+      `# T\n\n## Map\n\n<!-- BEGIN GENERATED: x -->\n\`\`\`mermaid\ngraph TD\n  a["src/engine/"]\n\`\`\`\n<!-- END GENERATED: x -->\n`,
+      [],
+    ],
+    [
+      "a node defined inline on an edge line",
+      flowchart('a["x"] -->|label| b["src/engine/nowhere.ts<br>nothing()"]'),
+      ['"src/engine/nowhere.ts<br>nothing()": src/engine/nowhere.ts does not exist'],
+    ],
+    [
+      "a missing file",
+      page("src/engine/nowhere.ts<br>fold()"),
+      ['"src/engine/nowhere.ts<br>fold()": src/engine/nowhere.ts does not exist'],
+    ],
     [
       "an unexported symbol",
-      "src/engine/layers.ts<br>foldEverything()",
-      ["src/engine/layers.ts exports no foldEverything"],
+      page("src/engine/layers.ts<br>foldEverything()"),
+      [
+        '"src/engine/layers.ts<br>foldEverything()": src/engine/layers.ts exports no foldEverything',
+      ],
     ],
     [
       "a symbol on a directory",
-      "src/engine/<br>mergeLayers()",
-      ["src/engine/ is a directory, so it exports no mergeLayers"],
+      page("src/engine/<br>mergeLayers()"),
+      ['"src/engine/<br>mergeLayers()": src/engine/ is a directory, so it exports no mergeLayers'],
     ],
     [
       "identifiers after a path that it does not export",
-      "src/engine/layers.ts the fold",
-      ["src/engine/layers.ts exports no the", "src/engine/layers.ts exports no fold"],
+      page("src/engine/layers.ts the fold"),
+      [
+        '"src/engine/layers.ts the fold": src/engine/layers.ts exports no the',
+        '"src/engine/layers.ts the fold": src/engine/layers.ts exports no fold',
+      ],
     ],
     [
       "a token that is neither",
-      "src/engine/layers.ts mergeLayers() re-exported",
-      ['"re-exported" is neither a symbol nor a path'],
+      page("src/engine/layers.ts mergeLayers() re-exported"),
+      [`"src/engine/layers.ts mergeLayers() re-exported": "re-exported" ${NEITHER_TAIL}`],
     ],
     [
       "a caption after the path, which reads as symbols",
-      "src/engine/layers.ts<br>low to high",
+      page("src/engine/layers.ts<br>low to high"),
       [
-        "src/engine/layers.ts exports no low",
-        "src/engine/layers.ts exports no to",
-        "src/engine/layers.ts exports no high",
+        '"src/engine/layers.ts<br>low to high": src/engine/layers.ts exports no low',
+        '"src/engine/layers.ts<br>low to high": src/engine/layers.ts exports no to',
+        '"src/engine/layers.ts<br>low to high": src/engine/layers.ts exports no high',
       ],
     ],
     [
       "a type and an unexported name in a comma list",
-      "src/sections/contract/module.ts<br>SectionModule, NeverExported",
-      ["src/sections/contract/module.ts exports no NeverExported"],
+      page("src/sections/contract/module.ts<br>SectionModule, NeverExported"),
+      [
+        '"src/sections/contract/module.ts<br>SectionModule, NeverExported": src/sections/contract/module.ts exports no NeverExported',
+      ],
     ],
     [
       "a mistyped path root hiding as a caption",
-      "srcc/engine/layers.ts<br>nonexistent()",
+      page("srcc/engine/layers.ts<br>nonexistent()"),
       [
-        '"srcc/engine/layers.ts" looks like code but reads as a caption',
-        '"nonexistent()" looks like code but reads as a caption',
+        `"srcc/engine/layers.ts<br>nonexistent()": "srcc/engine/layers.ts" ${CAPTION_TAIL}`,
+        `"srcc/engine/layers.ts<br>nonexistent()": "nonexistent()" ${CAPTION_TAIL}`,
       ],
     ],
     [
       "a symbol list broken by punctuation",
-      "src/engine/layers.ts<br>mergeLayers(); nonexistent()",
+      page("src/engine/layers.ts<br>mergeLayers(); nonexistent()"),
       [
-        '"mergeLayers();" is neither a symbol nor a path',
-        "src/engine/layers.ts exports no nonexistent",
+        `"src/engine/layers.ts<br>mergeLayers(); nonexistent()": "mergeLayers();" ${NEITHER_TAIL}`,
+        '"src/engine/layers.ts<br>mergeLayers(); nonexistent()": src/engine/layers.ts exports no nonexistent',
       ],
     ],
     [
       "a lone symbol with no path to bind to",
-      "the fold<br>mergeLayers()",
-      ['"mergeLayers()" looks like code but reads as a caption'],
+      page("the fold<br>mergeLayers()"),
+      [`"the fold<br>mergeLayers()": "mergeLayers()" ${CAPTION_TAIL}`],
     ],
-  ])("rejects %s", (_case, label, errors) => {
-    const problems = diagramProblems(page(label), ROOT);
-    expect(problems).toHaveLength(errors.length);
-    for (const [index, error] of errors.entries()) {
-      expect(problems[index]).toContain(error);
-    }
-  });
-
-  test.each<[string, string]>([
-    ["a round node", 'a("src/engine/layers.ts nothing()")'],
-    ["a stadium node", 'a(["src/engine/layers.ts nothing()"])'],
-    ["a rhombus node", 'a{"src/engine/layers.ts nothing()"}'],
-    ["a flag node", 'a>"src/engine/layers.ts nothing()"]'],
-  ])("reads the label of %s", (_case, node) => {
-    const markdown = `# T\n\n\`\`\`mermaid\nflowchart LR\n  ${node}\n\`\`\`\n\n${demo}\n`;
-    expect(diagramProblems(markdown, ROOT)).toEqual([
-      '"src/engine/layers.ts nothing()": src/engine/layers.ts exports no nothing',
-    ]);
-  });
-
-  test("rejects an unquoted node label", () => {
-    const markdown = `# T\n\n\`\`\`mermaid\nflowchart LR\n  a[src/engine/layers.ts nothing()]\n\`\`\`\n\n${demo}\n`;
-    expect(diagramProblems(markdown, ROOT)).toEqual([
-      'node "a[src/engine/layers.ts nothing()]" has an unquoted label; quote it so the pins can read it',
-    ]);
-  });
-
-  test.each<[string, string, string]>([
+    // Every node shape with a quoted label reads the same way.
     [
-      "no demonstration line",
-      "Some prose.",
-      'line 3: the diagram has no "Demonstrated by:" line before the next heading',
+      "a round node",
+      flowchart('a("src/engine/layers.ts nothing()")'),
+      ['"src/engine/layers.ts nothing()": src/engine/layers.ts exports no nothing'],
     ],
     [
-      "a relative demonstration link",
-      "Demonstrated by: [x](../test/engine/layers.test.ts).",
-      `line 3: "../test/engine/layers.test.ts" is not a ${REPO_FILE_URL} link`,
+      "a stadium node",
+      flowchart('a(["src/engine/layers.ts nothing()"])'),
+      ['"src/engine/layers.ts nothing()": src/engine/layers.ts exports no nothing'],
     ],
     [
-      "a demonstration link to a missing file",
-      `Demonstrated by: [x](${REPO_FILE_URL}test/engine/nowhere.test.ts).`,
-      `line 3: "${REPO_FILE_URL}test/engine/nowhere.test.ts" names a file that does not exist`,
+      "a rhombus node",
+      flowchart('a{"src/engine/layers.ts nothing()"}'),
+      ['"src/engine/layers.ts nothing()": src/engine/layers.ts exports no nothing'],
     ],
     [
-      "a demonstration line linking nothing",
-      "Demonstrated by: the layers test.",
-      'line 3: the "Demonstrated by:" line links nothing',
+      "a flag node",
+      flowchart('a>"src/engine/layers.ts nothing()"]'),
+      ['"src/engine/layers.ts nothing()": src/engine/layers.ts exports no nothing'],
     ],
-  ])("rejects a concept diagram with %s", (_case, tail, error) => {
-    expect(diagramProblems(page("src/engine/layers.ts", tail), ROOT)).toEqual([error]);
+    [
+      "an unquoted node label",
+      flowchart("a[src/engine/layers.ts nothing()]"),
+      [
+        'node "a[src/engine/layers.ts nothing()]" has an unquoted label; quote it so the pins can read it',
+      ],
+    ],
+    // The demonstration line a concept diagram needs, absent or malformed.
+    [
+      "a concept diagram with no demonstration line",
+      page("src/engine/layers.ts", "Some prose."),
+      ['line 3: the diagram has no "Demonstrated by:" line before the next heading'],
+    ],
+    [
+      "a concept diagram with a relative demonstration link",
+      page("src/engine/layers.ts", "Demonstrated by: [x](../test/engine/layers.test.ts)."),
+      [`line 3: "../test/engine/layers.test.ts" is not a ${REPO_FILE_URL} link`],
+    ],
+    [
+      "a concept diagram with a demonstration link to a missing file",
+      page(
+        "src/engine/layers.ts",
+        `Demonstrated by: [x](${REPO_FILE_URL}test/engine/nowhere.test.ts).`,
+      ),
+      [`line 3: "${REPO_FILE_URL}test/engine/nowhere.test.ts" names a file that does not exist`],
+    ],
+    [
+      "a concept diagram whose demonstration line sits in a code block, where it links nothing",
+      page("src/engine/layers.ts", `\`\`\`text\n${demo}\n\`\`\``),
+      ['line 3: the diagram has no "Demonstrated by:" line before the next heading'],
+    ],
+    [
+      "a concept diagram whose demonstration link holds a parenthesis",
+      page(
+        "src/engine/layers.ts",
+        `Demonstrated by: [x](${REPO_FILE_URL}test/(x)/nowhere.test.ts).`,
+      ),
+      [`line 3: "${REPO_FILE_URL}test/(x)/nowhere.test.ts" names a file that does not exist`],
+    ],
+    [
+      "a concept diagram whose demonstration link sits inside emphasis",
+      page(
+        "src/engine/layers.ts",
+        `Demonstrated by: **[x](${REPO_FILE_URL}test/engine/nowhere.test.ts)**.`,
+      ),
+      [`line 3: "${REPO_FILE_URL}test/engine/nowhere.test.ts" names a file that does not exist`],
+    ],
+    [
+      "a concept diagram with a demonstration line linking nothing",
+      page("src/engine/layers.ts", "Demonstrated by: the layers test."),
+      ['line 3: the "Demonstrated by:" line links nothing'],
+    ],
+  ])("%s", (_name, markdown, problems) => {
+    expect(diagramProblems(markdown, ROOT)).toEqual(problems);
   });
+});
 
-  test("a diagram inside a generated region needs no demonstration line", () => {
-    const generated = `# T\n\n## Map\n\n<!-- BEGIN GENERATED: x -->\n\`\`\`mermaid\ngraph TD\n  a["src/engine/"]\n\`\`\`\n<!-- END GENERATED: x -->\n`;
-    expect(diagramProblems(generated, ROOT)).toEqual([]);
+describe("a label's symbols are the module's exports", () => {
+  /** A module whose exports are spelled every way but `export const`, and whose one template literal shows a declaration it never makes. */
+  const MODULE = [
+    "const shown = `",
+    "export function ghost() {}",
+    "`;",
+    "const listed = 1;",
+    "export { listed, shown };",
+    'export { inner as renamed } from "./inner.js";',
+    "export function* walk() {}",
+    "export abstract class Base {}",
+    "",
+  ].join("\n");
+
+  // A regex over the source took the shown declaration for an export and missed every form below it, so a diagram could name a symbol the module never exports.
+  test("read from the syntax tree: a list, a re-export, a generator, an abstract class, and nothing a string shows", async () => {
+    await withTempDir("gsac-diagram-exports-", async (root) => {
+      mkdirSync(join(root, "src"));
+      writeFileSync(join(root, "src", "forms.ts"), MODULE);
+      const label = "src/forms.ts<br>listed, shown, renamed, walk(), Base, ghost()";
+      const markdown = `\`\`\`mermaid\nflowchart LR\n  a["${label}"]\n\`\`\`\n\nDemonstrated by: [x](${REPO_FILE_URL}src/forms.ts).\n`;
+      expect(diagramProblems(markdown, root)).toEqual([
+        `"${label}": src/forms.ts exports no ghost`,
+      ]);
+    });
   });
 });

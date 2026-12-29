@@ -10,6 +10,7 @@ export {
   type DiscoveryFilters,
   discoverRepos,
 } from "./discovery/discover.js";
+export { compileExcludePattern, type ExcludePattern } from "./discovery/exclude-pattern.js";
 export { parseReposInput } from "./discovery/repos-input.js";
 export {
   type CentralTarget,
@@ -36,13 +37,7 @@ export {
   failRun,
 } from "./flows/deliver.js";
 export { executeRun, type RunDeps, type RunEnd } from "./flows/execute.js";
-export {
-  type ConfigEnv,
-  type InputReader,
-  parseConfig,
-  type RunCapabilities,
-  type RunConfig,
-} from "./flows/inputs.js";
+export type { ConfigEnv, InputReader } from "./flows/inputs.js";
 export { readLayerFiles } from "./flows/layers.js";
 export {
   type ApplyOptions,
@@ -65,6 +60,7 @@ export {
 export { type MultiConfig, runMulti } from "./flows/multi.js";
 export type { TargetOutcome } from "./flows/redact.js";
 export { type RenderConfig, runRender } from "./flows/render.js";
+export { parseConfig, type RunCapabilities, type RunConfig } from "./flows/run-config.js";
 export { parseSettingsDoc, readSettingsFile } from "./flows/settings-read.js";
 export { runSingle, type SingleConfig, type SingleOutcome } from "./flows/single.js";
 export {
@@ -74,17 +70,23 @@ export {
   type SnapshotConfig,
 } from "./flows/snapshot.js";
 export {
-  type ApiError,
   type ClientAnswer,
   DEFAULT_API_VERSION,
   GitHubApi,
   type GitHubApiOptions,
   type GitHubClient,
   type GraphqlOp,
-  isPermissionError,
-  isRateLimitError,
+  type ListOptions,
+  PAGE_SIZE,
   type RequestMark,
 } from "./github/api.js";
+export {
+  type ApiError,
+  type ApiErrorKind,
+  classifyApiError,
+  isPermissionError,
+  isRateLimitError,
+} from "./github/api-error.js";
 export {
   type AnnotationLevel,
   type CollectedLine,
@@ -113,6 +115,12 @@ export {
   UNDECLARED_POLICY_SECTIONS,
   type UndeclaredPolicySection,
 } from "./schema.js";
+export type {
+  PlainTyped,
+  SectionInput,
+  ValidatedBrand,
+  ValidatedInput,
+} from "./sections/contract/declared.js";
 export {
   type EndpointDecl,
   endpointMethod,
@@ -121,14 +129,11 @@ export {
 } from "./sections/contract/endpoints.js";
 export type { SectionFailure } from "./sections/contract/errors.js";
 export type { GraphqlOpDecl } from "./sections/contract/graphql.js";
-export {
-  type SectionInput,
-  type SectionModule,
-  type SectionSnapshot,
-  sectionGrant,
-  type ValidatedBrand,
-  type ValidatedInput,
+export type {
+  SectionModule,
+  SectionSnapshot,
 } from "./sections/contract/module.js";
+export { sectionGrant } from "./sections/contract/operations.js";
 export {
   type DenialPolicy,
   type OnMissingPermission,

@@ -27,6 +27,7 @@ import { REPORT_HEADING } from "../../src/report/composer.js";
 import type { PrivateReportChannel } from "../../src/report/delivery.js";
 import { ISSUE_TITLE, MARKER_LABEL } from "../../src/report/issue-report.js";
 import { captureIo } from "../io/capture.js";
+import { expectSealed, publicSurfaces } from "../io/leak-sweep.js";
 import { MockApi } from "../mock-api.js";
 
 /** A MockApi whose requests land in the same event log as the port's lines. */
@@ -145,35 +146,50 @@ describe("engineOutcome", () => {
 });
 
 describe("withDelivery", () => {
-  test.each<[PrivateReportChannel, Exposure, boolean]>([
-    ["none", PRIVATE, false],
-    ["issue", PRIVATE, true],
-    ["issue", { kind: "redacted", visibility: "internal" }, true],
-    ["issue", { kind: "redacted", visibility: "unknown" }, false],
-    ["issue", SHOWN, false],
-    ["issue-on-failure", PRIVATE, true],
-    ["artifact", PRIVATE, false],
-  ])("under %s a %j target injects the marker: %p", async (channel, exposure, injects) => {
-    // The artifact channel opens only with an upload port; nothing is delivered here.
-    const uploader: ArtifactUploader | undefined =
-      channel === "artifact" ? { upload: async () => ({ uploaded: true as const }) } : undefined;
-    await delivered(
-      cfg(channel, "apply"),
-      {},
-      async (delivery, io) => {
-        const opened = {
-          repo: repo("o/priv"),
-          channel: publicChannel(io, "o/priv", true),
-          exposure,
-        };
-        await delivery.target(opened, async (injectsMarker) => {
-          expect(injectsMarker).toBe(injects);
-          return outcome("clean");
-        });
-      },
-      uploader,
-    );
-  });
+  // Who is asked: only an issue channel reads the marker label, and only for a target it will report on.
+  const markerRead = `GET /repos/o/priv/labels/${MARKER_LABEL}`;
+  // An unrouted GET is the double's 404: the target holds no marker label, so there is none to declare.
+  const LABEL = { held: { [markerRead]: { data: { name: MARKER_LABEL } } }, absent: {} };
+  const INTERNAL: Exposure = { kind: "redacted", visibility: "internal" };
+  const UNKNOWN: Exposure = { kind: "redacted", visibility: "unknown" };
+  test.each<[PrivateReportChannel, Exposure, keyof typeof LABEL, boolean, number]>([
+    ["none", PRIVATE, "held", false, 0],
+    ["issue", PRIVATE, "held", true, 1],
+    ["issue", INTERNAL, "held", true, 1],
+    ["issue", PRIVATE, "absent", false, 1],
+    ["issue", UNKNOWN, "held", false, 0],
+    ["issue", SHOWN, "held", false, 0],
+    ["issue-on-failure", PRIVATE, "held", true, 1],
+    ["issue-on-failure", PRIVATE, "absent", false, 1],
+    ["artifact", PRIVATE, "held", false, 0],
+  ])(
+    "under %s a %j target with the marker label %s injects it: %p, after %i read(s)",
+    async (channel, exposure, label, injects, reads) => {
+      // The artifact channel opens only with an upload port; nothing is delivered here.
+      const uploader: ArtifactUploader | undefined =
+        channel === "artifact" ? { upload: async () => ({ uploaded: true as const }) } : undefined;
+      const asked: string[] = [];
+      await delivered(
+        cfg(channel, "apply"),
+        LABEL[label],
+        async (delivery, io, events) => {
+          const opened = {
+            repo: repo("o/priv"),
+            channel: publicChannel(io, "o/priv", true),
+            exposure,
+          };
+          await delivery.target(opened, async (injectsMarker) => {
+            // The read is over before the target's work starts, so the work plans against its answer.
+            asked.push(...events);
+            expect(injectsMarker).toBe(injects);
+            return outcome("clean");
+          });
+        },
+        uploader,
+      );
+      expect(asked).toEqual(Array(reads).fill(`api ${markerRead}`));
+    },
+  );
 
   test("channel none: a redacted target closes sealed and speaks one closed-value line; a shown target closes open and stays silent", async () => {
     const { api } = await delivered(cfg("none", "apply"), {}, async (delivery, io, events) => {
@@ -218,11 +234,12 @@ describe("withDelivery", () => {
           async () => outcome("drift", [{ key: "labels", status: "drift", detail: ["+ CANARY"] }]),
         );
         expect(events).toEqual([
+          `api GET /repos/o/priv/labels/${MARKER_LABEL}`,
           "api POST /repos/o/priv/labels",
           `api GET /repos/o/priv/issues?state=all&labels=${MARKER_LABEL}&per_page=100&page=1`,
           "api PATCH /repos/o/priv/issues/7",
           "log: report: updated issue #7 in private repository #1",
-          `annotate warning: private repository #1: drift - labels. ${REDACTED_NOTE}`,
+          "annotate warning: private repository #1: drift - labels. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
         ]);
 
         events.length = 0;
@@ -235,11 +252,12 @@ describe("withDelivery", () => {
           },
           async () => outcome("clean"),
         );
-        expect(events).toHaveLength(1);
-        expect(events[0]).toStartWith(
-          "annotate notice: private repository #2: visibility could not be verified",
-        );
-        expect(events.join("\n")).not.toContain("o/maybe");
+        // Pinned whole, as literal text: a line equal to it cannot name o/maybe. A sweep for the slug would have no
+        // control, since this target closed in the clear prints no line at all.
+        expect(events).toEqual([
+          "annotate notice: private repository #2: visibility could not be verified (the repository-metadata probe failed or was inconclusive - typically the token cannot read the target repository), " +
+            "so the private report was withheld rather than risk delivering it to a public repository. Grant the token metadata read access and re-run; a transient API failure also leaves visibility unverified",
+        ]);
       },
     );
     const patch = api.calls.find((c) => c.method === "PATCH");
@@ -360,28 +378,35 @@ describe("concludeRun", () => {
   });
 
   test("multi: repos-result keys a redacted target by its placeholder, skipped sections dedupe across targets, worst-of decides", () => {
-    const { io, events, outputs } = captureIo();
-    const hidden = redactedChannel(io, "o/priv", "private repository #1");
-    const shown = publicChannel(io, "o/pub", true);
-    const code = concludeRun(io, {
-      kind: "multi",
-      mode: "apply",
-      targets: [
-        {
-          source: "remote",
-          result: "partial",
-          display: shown.display,
-          detail: shown.close({ outcomes: [applied, skipped] }),
-        },
-        {
-          source: "central",
-          result: "partial",
-          display: hidden.display,
-          detail: hidden.close({ outcomes: [skipped], note: "note with o/priv inside" }),
-        },
-      ],
-    });
-    expect(code).toBe(0);
+    /** The two targets concluded, o/priv closed through the channel `open` gives it. */
+    const concluded = (open: (io: Io) => TargetChannel) => {
+      const recorded = captureIo();
+      const { io } = recorded;
+      const priv = open(io);
+      const shown = publicChannel(io, "o/pub", true);
+      const code = concludeRun(io, {
+        kind: "multi",
+        mode: "apply",
+        targets: [
+          {
+            source: "remote",
+            result: "partial",
+            display: shown.display,
+            detail: shown.close({ outcomes: [applied, skipped] }),
+          },
+          {
+            source: "central",
+            result: "partial",
+            display: priv.display,
+            detail: priv.close({ outcomes: [skipped], note: "note with o/priv inside" }),
+          },
+        ],
+      });
+      expect(code).toBe(0);
+      return recorded;
+    };
+    const hidden = concluded((io) => redactedChannel(io, "o/priv", "private repository #1"));
+    const { events, outputs } = hidden;
     expect(JSON.parse(outputs["repos-result"] ?? "")).toEqual({
       "o/pub": { result: "partial", source: "remote", "skipped-sections": ["rulesets"] },
       "private repository #1": {
@@ -402,7 +427,9 @@ describe("concludeRun", () => {
       "output repos-result",
       "log: result: partial",
     ]);
-    expect(events.join("\n")).not.toContain("o/priv");
+    // Swept over the whole summary: the event log keeps its first line only.
+    const clear = concluded((io) => publicChannel(io, "o/priv", true));
+    expectSealed(publicSurfaces(hidden), publicSurfaces(clear), ["o/priv"]);
   });
 
   test("failRun: the problem's line, then the conclusion a failed target gets, with no summary", () => {

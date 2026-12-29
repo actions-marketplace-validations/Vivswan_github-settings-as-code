@@ -1,7 +1,8 @@
 /**
  * The architecture lint (bun run lint:arch): src/ imports between layers must be exactly the edges architecture.yml
- * declares; an undeclared edge and a stale allowance both fail. dependency-cruiser was the intended tool, but it
- * needs the TypeScript compiler API, which the pinned typescript 7 no longer ships, so it resolves nothing here.
+ * declares; an undeclared edge and a stale allowance both fail. dependency-cruiser 18.7.2 was the intended tool:
+ * beside the pinned typescript 7.0.2 it cruises 0 modules, and through @swc/core it drops the `import("./x.js").T`
+ * type edges. Revisit at dependency-cruiser 18.8 stable; its beta names typescript 7.1 as the first 7 it supports.
  *   runtime loads: imports, re-exports, literal `import()` and `require()`   -> edges
  *   type-only imports and re-exports                                         -> edges too
  *   `import("./x.js").T`, `import X = require("./x.js")` in type positions   -> edges too
@@ -11,18 +12,23 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { inspect } from "node:util";
+import { type Node as ESTreeNode, walk } from "estree-walker";
 import { err, ok, Result } from "neverthrow";
-import { type Node, parseSync } from "oxc-parser";
+import { type Node, type Program, parseSync } from "oxc-parser";
 import { parseDocument } from "yaml";
 import { z } from "zod";
-import { countNoun } from "../../src/text.js";
+import { countNoun, quote } from "../../src/text.js";
+import { runMain } from "./lib/entry.js";
 
 export const ARCHITECTURE_PATH = "architecture.yml";
 
 export interface Architecture {
   /** layer -> the src/ paths it owns (a `/` suffix means a directory). */
   readonly layers: Readonly<Record<string, readonly string[]>>;
+
+  /** Glob patterns of the src/ files outside the lint. */
   readonly exclude: readonly string[];
+
   /** from -> the layers it may import. */
   readonly edges: Readonly<Record<string, readonly string[]>>;
 }
@@ -37,13 +43,16 @@ const ARCHITECTURE = z.strictObject({
 /** `layers.engine[0]`, `edges["plain-data"]`: the yaml key as a reader would write it in code. */
 function keyPath(path: readonly PropertyKey[]): string {
   return path
-    .map((segment, index) =>
-      typeof segment === "number"
-        ? `[${segment}]`
-        : /^[A-Za-z_]\w*$/.test(String(segment))
-          ? `${index === 0 ? "" : "."}${String(segment)}`
-          : `[${JSON.stringify(String(segment))}]`,
-    )
+    .map((segment, index) => {
+      if (typeof segment === "number") {
+        return `[${segment}]`;
+      }
+      const name = String(segment);
+      if (/^[A-Za-z_]\w*$/.test(name)) {
+        return index === 0 ? name : `.${name}`;
+      }
+      return `[${JSON.stringify(name)}]`;
+    })
     .join("");
 }
 
@@ -83,13 +92,31 @@ export function parseArchitecture(root: string): Result<Architecture, string[]> 
     return err(doc.error);
   }
   const parsed = ARCHITECTURE.safeParse(doc.value);
-  return parsed.success
-    ? ok(parsed.data)
-    : err(located(parsed.error.issues.flatMap((issue) => describeIssue(doc.value, issue))));
+  if (!parsed.success) {
+    return err(located(parsed.error.issues.flatMap((issue) => describeIssue(doc.value, issue))));
+  }
+  const merged = mergedMermaidNodes(parsed.data);
+  return merged.length > 0 ? err(located(merged)) : ok(parsed.data);
 }
 
 function located(problems: readonly string[]): string[] {
   return problems.map((problem) => `${ARCHITECTURE_PATH}: ${problem}`);
+}
+
+/** A hyphen in a layer name is edge syntax to mermaid, so ids swap it for an underscore. */
+function mermaidId(layer: string): string {
+  return layer.replace(/-/g, "_");
+}
+
+/** The id mapping is not injective, so two layer names can share a node; the declaration refuses that pair. */
+function mergedMermaidNodes(arch: Architecture): string[] {
+  return [...Map.groupBy(Object.keys(arch.layers), mermaidId)].flatMap(([id, layers]) =>
+    layers.length > 1
+      ? [
+          `layers ${layers.map(quote).join(" and ")} share the mermaid id ${id}, which would draw them as one node of the module map; rename all but one`,
+        ]
+      : [],
+  );
 }
 
 /** For callers that render rather than lint (docs, tests): a malformed declaration is fatal to them. */
@@ -108,19 +135,10 @@ function layerOf(arch: Architecture, path: string): string | undefined {
   )?.[0];
 }
 
-function* nodesOf(value: unknown): Generator<Node> {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      yield* nodesOf(item);
-    }
-  } else if (typeof value === "object" && value !== null) {
-    if ("type" in value && typeof value.type === "string") {
-      yield value as Node;
-    }
-    for (const child of Object.values(value)) {
-      yield* nodesOf(child);
-    }
-  }
+/** `visit` on every node of `program`, preorder. estree-walker finds the children by the fields carrying a `type`,
+ * so oxc's TypeScript nodes walk like the ESTree ones; only its signature is typed to ESTree, hence the casts. */
+function eachNode(program: Program, visit: (node: Node) => void): void {
+  walk(program as unknown as ESTreeNode, { enter: (node) => visit(node as unknown as Node) });
 }
 
 /** The expression under the wrappers parentheses and TypeScript add: `(require)(x)`, `require!(x)`,
@@ -160,17 +178,21 @@ function isModuleLoad(node: Node): boolean {
   }
 }
 
+/** The expression naming the module a load reads: `require`'s first argument, else the node's source. */
+function requestExpression(node: Node): Node | null | undefined {
+  if (node.type === "TSExternalModuleReference") {
+    return node.expression;
+  }
+  if (node.type === "CallExpression") {
+    return node.arguments[0];
+  }
+  return "source" in node ? node.source : undefined;
+}
+
 /** The module a load names, or undefined when the specifier is computed (`import(x)`, `require(x)`, a template
  * with expressions), which the graph cannot follow. */
 function literalModuleRequest(node: Node): string | undefined {
-  const raw =
-    node.type === "TSExternalModuleReference"
-      ? node.expression
-      : node.type === "CallExpression"
-        ? node.arguments[0]
-        : "source" in node
-          ? node.source
-          : undefined;
+  const raw = requestExpression(node);
   const request = raw === undefined || raw === null ? undefined : unwrapped(raw);
   if (request?.type === "Literal" && typeof request.value === "string") {
     return request.value;
@@ -181,8 +203,9 @@ function literalModuleRequest(node: Node): string | undefined {
   return undefined;
 }
 
-/** Every relative specifier `text` loads, each once. A file that does not parse or loads a module through a
- * computed specifier throws naming the line: a dropped edge would let a forbidden import pass. */
+/** Every relative specifier `text` loads, each once, the bare `.` and `..` (a directory's index) included. A file
+ * that does not parse or loads a module through a computed specifier throws naming the line: a dropped edge would
+ * let a forbidden import pass. */
 export function importSpecifiers(text: string, file: string): string[] {
   const { program, errors } = parseSync(file, text);
   const lineOf = (offset: number): number => text.slice(0, offset).split("\n").length;
@@ -193,9 +216,9 @@ export function importSpecifiers(text: string, file: string): string[] {
     );
   }
   const specifiers = new Set<string>();
-  for (const node of nodesOf(program)) {
+  eachNode(program, (node) => {
     if (!isModuleLoad(node)) {
-      continue;
+      return;
     }
     const specifier = literalModuleRequest(node);
     if (specifier === undefined) {
@@ -204,8 +227,8 @@ export function importSpecifiers(text: string, file: string): string[] {
       );
     }
     specifiers.add(specifier);
-  }
-  return [...specifiers].filter((specifier) => /^\.\.?\//.test(specifier));
+  });
+  return [...specifiers].filter((specifier) => /^\.\.?(?:\/|$)/.test(specifier));
 }
 
 /** Source spells the emitted `.js`, hence the `.ts` and `/index.ts` candidates. Nothing found throws: a dangling
@@ -236,7 +259,11 @@ function* sourceFiles(root: string, arch: Architecture): Generator<string> {
   }
 }
 
-export function lintArchitecture(root: string, arch = readArchitecture(root)): string[] {
+/** The cross-layer edges src/ draws, keyed `from -> to` with the imports drawing each, and the files no layer owns. */
+function drawnEdges(
+  root: string,
+  arch: Architecture,
+): { drawn: Map<string, string[]>; problems: string[] } {
   const drawn = new Map<string, string[]>();
   const problems: string[] = [];
   for (const file of sourceFiles(root, arch)) {
@@ -253,12 +280,20 @@ export function lintArchitecture(root: string, arch = readArchitecture(root)): s
         problems.push(
           `${target} (imported by ${file}) belongs to no layer in ${ARCHITECTURE_PATH}`,
         );
-      } else if (to !== from) {
-        const key = `${from} -> ${to}`;
-        drawn.set(key, [...(drawn.get(key) ?? []), `${file} -> ${target}`]);
+        continue;
       }
+      if (to === from) {
+        continue;
+      }
+      const key = `${from} -> ${to}`;
+      drawn.set(key, [...(drawn.get(key) ?? []), `${file} -> ${target}`]);
     }
   }
+  return { drawn, problems };
+}
+
+export function lintArchitecture(root: string, arch = readArchitecture(root)): string[] {
+  const { drawn, problems } = drawnEdges(root, arch);
   const declared = new Set(
     Object.entries(arch.edges).flatMap(([from, targets]) =>
       targets.map((to) => `${from} -> ${to}`),
@@ -279,29 +314,31 @@ export function lintArchitecture(root: string, arch = readArchitecture(root)): s
   return problems;
 }
 
-/** A hyphen in a layer name is edge syntax to mermaid, so ids swap it for an underscore. */
 export function renderArchitectureMermaid(arch: Architecture): string {
-  const id = (layer: string): string => layer.replace(/-/g, "_");
   return [
     "graph TD",
-    ...Object.entries(arch.layers).map(([name, paths]) => `  ${id(name)}["${paths.join("<br>")}"]`),
+    ...Object.entries(arch.layers).map(
+      ([name, paths]) => `  ${mermaidId(name)}["${paths.join("<br>")}"]`,
+    ),
     ...Object.entries(arch.edges).flatMap(([from, targets]) =>
-      targets.map((to) => `  ${id(from)} --> ${id(to)}`),
+      targets.map((to) => `  ${mermaidId(from)} --> ${mermaidId(to)}`),
     ),
   ].join("\n");
 }
 
 if (import.meta.main) {
-  const root = join(import.meta.dir, "..", "..");
-  const problems = parseArchitecture(root).match(
-    (arch) => lintArchitecture(root, arch),
-    (problems) => problems,
-  );
-  if (problems.length > 0) {
-    console.error(
-      `lint:arch: ${countNoun(problems.length, "problem", "problems")}\n  ${problems.join("\n  ")}`,
+  await runMain("arch-lint", () => {
+    const root = join(import.meta.dir, "..", "..");
+    const problems = parseArchitecture(root).match(
+      (arch) => lintArchitecture(root, arch),
+      (problems) => problems,
     );
-    process.exit(1);
-  }
-  console.log(`lint:arch: src/ imports match ${ARCHITECTURE_PATH}`);
+    if (problems.length > 0) {
+      console.error(
+        `lint:arch: ${countNoun(problems.length, "problem", "problems")}\n  ${problems.join("\n  ")}`,
+      );
+      return 1;
+    }
+    console.log(`lint:arch: src/ imports match ${ARCHITECTURE_PATH}`);
+  });
 }

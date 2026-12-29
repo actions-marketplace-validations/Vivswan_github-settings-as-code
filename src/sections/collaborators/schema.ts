@@ -1,12 +1,11 @@
 /** The `collaborators:` section's entry-config declaration (see src/schema.ts). */
 
-import { z } from "zod";
+import type { z } from "zod";
 import { PermissionSchema } from "../shared/roles.js";
+import { open, pathSegmentName } from "../shared/schema-helpers.js";
 
-export const CollaboratorConfig = z
-  .object({
-    username: z.string(),
-    permission: PermissionSchema.optional(),
-  })
-  .meta({ id: "CollaboratorConfig" });
+export const CollaboratorConfig = open({
+  username: pathSegmentName("the username of a collaborator"),
+  permission: PermissionSchema.optional(),
+}).meta({ id: "CollaboratorConfig" });
 export type CollaboratorConfig = z.infer<typeof CollaboratorConfig>;

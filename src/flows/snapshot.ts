@@ -17,9 +17,16 @@ import { renderSnapshotYaml, snapshotRepository } from "../engine/snapshot.js";
 import type { GitHubClient } from "../github/api.js";
 import type { Io } from "../io.js";
 import type { Problem } from "../problem.js";
-import { closeTarget, conclude, failedTarget, type TargetResult } from "./deliver.js";
+import {
+  closeTarget,
+  conclude,
+  failedTarget,
+  type TargetResult,
+  targetFailure,
+} from "./deliver.js";
 import {
   DEFAULT_SETTINGS_FILE,
+  isRejected,
   openTarget,
   type ResolvedTargets,
   resolveTargets,
@@ -37,21 +44,24 @@ import { canonicalPath, landingNames, renameTarget, writeReplacing } from "./set
 import { openSingleRepoChannel } from "./single.js";
 import { snapshotTakenLine, writeSnapshotDirSummary, writeSummary } from "./summary.js";
 
-/**
- * The schema the written file's editor hint points at: the schema of this
- * release line, spelled as the README's quick start spells it. The marker
- * lets a major release rewrite the tag here (release-please-config.json lists
- * this file); test/docs/readme.test.ts pins it to the README's hint.
- */
+/** The schema the written file's editor hint points at, spelled as the README's quick start does; the release-please block markers let a major release rewrite the tag, and test/docs/readme.test.ts pins it to the README's hint. */
+
+// x-release-please-start-major
 export const SNAPSHOT_SCHEMA_URL =
-  "https://raw.githubusercontent.com/Vivswan/github-settings-as-code/v2/lib/settings.schema.json"; // x-release-please-major
+  "https://raw.githubusercontent.com/Vivswan/github-settings-as-code/v3/lib/settings.schema.json";
+
+// x-release-please-end
 
 interface SnapshotConfigBase {
+  /** Whether a denied section skips the document (warn) or fails the run. */
   onMissingPermission: "fail" | "warn";
+
   /** The allowlist; its required set is unused, since a snapshot never writes. */
   sections: SectionSelection;
+
   /** Whether to hide private/internal targets from the public view. */
   privateRepos: PrivateReposPolicy;
+
   /** The repository the run acts for; a target equal to it is never redacted. */
   selfSlug: string;
 }
@@ -85,14 +95,11 @@ function isWithin(path: string, dir: string): boolean {
 }
 
 /**
- * Whether one directory is or contains the other under either naming. As
- * spelled catches a symlink INSIDE one that leads into the other (repos-dir
- * "out/central" -> "../authored" under snapshot-dir "out"); as the filesystem
- * names them catches a case alias or a symlink TO the other. The dir form
- * writes join(snapshotDir, owner, name), and join collapses "link/.." before
- * the OS sees it, so the filesystem naming starts from the collapsed spelling
- * too: "link/../snapshots" lands beside link, never inside its target. The
- * file form writes its spelling raw and stays on OS semantics.
+ * Both namings of the written path, each starting from resolve(): the dir form writes join(snapshotDir, owner, name),
+ * and join collapses "link/.." before the OS sees it.
+ *
+ * as spelled                  -> a link inside one leading into the other: repos-dir "out/central" -> "../authored" under snapshot-dir "out"
+ * as the filesystem names it  -> a case alias, or a link to the other
  */
 function overlap(a: string, b: string): boolean {
   return [resolve, (p: string) => canonicalPath(resolve(p))].some(
@@ -134,14 +141,14 @@ function destinationCollision(cfg: SnapshotConfig): Result<void, Problem> {
  * through the target's channel. The engine has already annotated every
  * skipped and failed section; the unsupported ones get one notice here, since
  * they are the sections the file will not carry. The written path names the
- * slug, so it travels in the result for the channel to seal.
+ * slug, so it travels in the result for the channel to seal. `pathInput` is
+ * the input the path came from, named when the write fails.
  */
 async function snapshotTarget(ctx: {
   api: GitHubClient;
   repo: RepoRef;
   cfg: SnapshotConfigBase;
   path: string;
-  /** The input the path came from, named when the write fails. */
   pathInput: "snapshot-file" | "snapshot-dir";
   channel: TargetChannel;
 }): Promise<TargetResult> {
@@ -187,17 +194,13 @@ async function snapshotTarget(ctx: {
 }
 
 /**
- * A target's file under the snapshot directory, in the repos-dir layout so the
- * directory can later serve as one, or why the target has none. SLUG_RE admits
- * "." and "..", which GitHub never issues but a repos entry can spell; either
- * would leave the directory. And the filesystem may carry the file onto
- * authored ground in a way the two inputs cannot show: a link under either
- * directory that leads into the other, or an owner spelled ".github". Two
- * targets can land on ONE file the same way (a link `out/bob -> out/alice`
- * with targets alice/r and bob/r), so every file this run writes is claimed
- * in `claimed` and a second target reaching it is refused. The refusal names
- * the earlier target through `display`, so a redacted one stays sealed, and
- * never the landing, whose spelling is the operator's.
+ * A target's file under the snapshot directory, in the repos-dir layout so the directory can later serve as one. The
+ * inputs are disjoint (overlap), yet the written path, followed by the filesystem, can still reach authored ground.
+ * A refusal names an earlier target through `display`, so a redacted one stays sealed.
+ *
+ * landing is an authored file           -> a link under either directory into the other, or an owner spelled ".github"
+ * landing inside the repos-dir          -> read back as a central file on the next run
+ * landing claimed by an earlier target  -> a link folding two owners: out/bob -> out/alice with alice/r and bob/r
  */
 function snapshotFilePath(
   cfg: Extract<SnapshotConfig, { form: "dir" }>,
@@ -206,11 +209,6 @@ function snapshotFilePath(
   claimed: Map<string, string>,
   display: (slug: string) => string,
 ): { path: string } | { error: string } {
-  if ([repo.owner, repo.name].some((part) => part === "." || part === "..")) {
-    return {
-      error: `the repository name "${repo.slug}" is not a GitHub owner/name (a "." or ".." segment), so it has no file under ${cfg.snapshotDir}`,
-    };
-  }
   const path = join(cfg.snapshotDir, repo.owner, `${repo.name}.yml`);
   const landing = canonicalPath(path);
   if (authored.has(landing)) {
@@ -282,7 +280,7 @@ async function snapshotFile(
     channel,
     () =>
       snapshotTarget({
-        api,
+        api: channel.client(api),
         repo: cfg.repo,
         cfg,
         path: cfg.snapshotFile,
@@ -311,42 +309,39 @@ async function snapshotDir(
   const claimed = new Map<string, string>();
   const targets: TargetOutcome[] = [];
   for (const target of resolved.targets) {
-    // The channel is opened BEFORE any processing so a failure lands in a
-    // redacted target's capture too; it is the only sink processing sees.
-    const opened = openTarget(resolved.plan, io, target.slug, resolved.visibilityOf);
-    const { channel, repo } = opened;
-    const fail = (message: string): TargetResult => {
-      channel.io.annotate("error", message);
-      return failedTarget(message);
-    };
-    let outcome: TargetResult;
-    if (repo === null) {
-      outcome = fail(
+    if (isRejected(target)) {
+      const { channel } = openTarget(resolved.plan, io, target.slug, resolved.visibilityOf);
+      const outcome = targetFailure(
+        channel.io,
         `the repository name "${target.slug}" from ${target.origin} is not an owner/name slug, so it cannot be snapshotted`,
       );
-    } else {
-      const located = snapshotFilePath(cfg, repo, authored, claimed, (slug) =>
-        resolved.plan.display(slug),
-      );
-      outcome =
-        "error" in located
-          ? fail(located.error)
-          : // A crash mid-target never stops the rest of the fleet; it becomes
-            // this target's failure, spoken only through its channel.
-            await attempt(
-              channel,
-              () =>
-                snapshotTarget({
-                  api,
-                  repo,
-                  cfg,
-                  path: located.path,
-                  pathInput: "snapshot-dir",
-                  channel,
-                }),
-              failedTarget,
-            );
+      targets.push({ source: target.source, ...(await closeTarget(io, channel, outcome)) });
+      continue;
     }
+    // The channel is opened BEFORE any processing so a failure lands in a
+    // redacted target's capture too; it is the only sink processing sees.
+    const { channel } = openTarget(resolved.plan, io, target.repo.slug, resolved.visibilityOf);
+    const located = snapshotFilePath(cfg, target.repo, authored, claimed, (slug) =>
+      resolved.plan.display(slug),
+    );
+    const outcome =
+      "error" in located
+        ? targetFailure(channel.io, located.error)
+        : // A crash mid-target never stops the rest of the fleet; it becomes
+          // this target's failure, spoken only through its channel.
+          await attempt(
+            channel,
+            () =>
+              snapshotTarget({
+                api: channel.client(api),
+                repo: target.repo,
+                cfg,
+                path: located.path,
+                pathInput: "snapshot-dir",
+                channel,
+              }),
+            failedTarget,
+          );
     targets.push({ source: target.source, ...(await closeTarget(io, channel, outcome)) });
   }
   return { form: "dir", takenAt, snapshotDir: cfg.snapshotDir, targets };

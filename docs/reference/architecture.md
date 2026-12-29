@@ -12,7 +12,7 @@ The [module map](#the-module-map) at the end is generated from [architecture.yml
 
 A Biome linter plugin, `lint/never-throw.grit`, enforces the never-throw rule: a function that can fail returns a neverthrow `Result` carrying a typed `Problem`, so an error is a value the caller handles. A section's `plan()`, `snapshot()`, and operation hooks carry a `SectionFailure` instead, which the engine loops match on by kind.
 
-A `throw` is allowed as a `BUG:` invariant, as a bare rethrow inside its own `catch`, or where a third party's contract demands it, in a file the plugin's entry in `biome.json` exempts and the plugin's header names with its reason.
+A `throw` is allowed as a `BUG:` invariant, as a bare rethrow inside its own `catch`, or where a third party's contract demands it, in a file the plugin's entry in `biome.local.jsonc` exempts and the plugin's header names with its reason.
 
 ## The journey of one settings file
 
@@ -76,7 +76,9 @@ flowchart LR
 - You declare, the engine diffs the declaration against the live repository, and apply converges the two.
 - A key you do not declare is never compared or touched, except under the three replacing writes ([Semantics](semantics.md) names them).
 - The one live-axis knob is `_undeclared`: what happens to a live resource the file does not declare. A knobbed list section's wrapper sets it; a file's top-level `_undeclared` sets it for every knobbed list section of that file, and the run input `undeclared` for every file; the section's default applies where none is set. `environments`, `branches`, and `workflows` apply no policy and refuse the knob ([Undeclared policy](undeclared-policy.md)).
-- Re-running an apply rewrites nothing the engine can read back, and a check right after it reads clean. Writes whose value GitHub does not read back recur by design: `interaction_limits` re-arms its expiry, every declared secret is re-sealed, and the Git LFS toggle and `check_suite_preferences` are re-sent on every apply.
+- Where an apply reached the declared state, a check right after it reads clean, and re-running the apply sends only the writes that recur by design.
+- Where the plan holds no operation for a declared state, apply prints that finding as a note and the next check as drift. Three examples: a `workflows` entry whose file does not exist, a `pull_request_creation_cap` where the cap endpoint answers 405, and a `pages` section with neither `build_type` nor `source` and no live site ([Semantics](semantics.md)).
+- Writes whose value GitHub does not read back recur by design: `interaction_limits` re-arms its expiry, every declared secret is re-sealed, and the Git LFS toggle and `check_suite_preferences` are re-sent on every apply.
 
 Demonstrated by: [test/e2e/scenarios/apply-idempotent-unconditional.yml](https://github.com/Vivswan/github-settings-as-code/blob/main/test/e2e/scenarios/apply-idempotent-unconditional.yml), [test/sections/actions_variables/scenarios/actions-variables-undeclared-keep-note.yml](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/actions_variables/scenarios/actions-variables-undeclared-keep-note.yml), [test/sections/actions_secrets/scenarios/actions-secrets-undeclared-delete.yml](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/actions_secrets/scenarios/actions-secrets-undeclared-delete.yml).
 
@@ -120,23 +122,28 @@ flowchart TD
   minted -->|the only input a planner accepts| plan
 ```
 
-One rule decides what belongs here: what the settings file alone shows wrong is refused when the file is parsed, naming the key and the fix, never discovered at apply time. A GET-only field, a value outside its enum, a contradictory key pair, two entries naming one label, a secret name GitHub would reject: each is an issue of this phase.
+One rule decides what belongs here: what the settings file alone cheaply shows wrong is refused when the file is parsed, naming the key and the fix. A GET-only field, a value outside its enum, a contradictory key pair, two entries naming one label, a secret name GitHub would reject: each is an issue of this phase.
+
+GitHub's own validation is not rebuilt here. What only GitHub can judge is refused by GitHub at apply, as a failure naming the key and the reason.
 
 The phase runs in check and apply before the first request to that repository's sections, and in render mode on every layer and on the fold. A layer of the fold is judged as its standalone view, the document minus the directives the fold consumes (`_layering`, the file-wide `_undeclared`, and the `_remove` entries); the fold itself is judged whole.
 
- In a multi-repo run the `defaults-file` document is validated before target resolution, so an invalid default stops the run before any write; a target's file is validated once fetched, so an earlier target's writes precede a later target's refusal. Three kinds of check take part:
+In a multi-repo run the `defaults-file` document is validated before target resolution, so an invalid default stops the run before any write; a target's file is validated once fetched, so an earlier target's writes precede a later target's refusal. Three kinds of check take part:
 
 - The zod shape of each section, with its cross-field rules. A rule still runs beside a sibling that failed, so one run reports the bad enum and the contradictory pair together.
 - The section's `validate` hook, required on every list section: duplicates by the section's key, a rename that collides, a nested list's own duplicates. Its issues carry paths under the section key, like the shape's.
 - Two document-wide walks: a value that is not plain YAML data (a tagged mapping, a list with a hole) and a passthrough number that is not finite.
+  Their proof is the `ProvedPlain` brand on the walk's output, the only input the `ValidatedSettings` mint accepts.
 
-Every issue the phase finds lands in one list: unknown directives, unknown sections, a single document's `_remove` markers, then each section's issues in apply order. Zero section requests reach that repository, and the run exits 1; in a multi-repo run only that target fails. One downgrade: an unknown section outside a non-empty `sections` allowlist is a warning, so an older action can run a file written for a newer one.
+Every issue the phase finds lands in one list: unknown directives, unknown sections, a single document's `_remove` markers, then each section's issues in apply order. Zero section requests reach that repository, and the run exits 1; in a multi-repo run only that target fails.
+
+Three downgrades, each a warning in place of an issue. An unknown section outside a non-empty `sections` allowlist, so an older action can run a file written for a newer one. And, in a document that otherwise validates, until the next major refuses them: a single document's top-level `_layering` outside its three values, and a `_remove` on an entry of a list that is not keyed.
 
 Two limits. A shape's own issues are capped at five per section, with a count of the rest; and a section's hook runs once its shape parsed, so a shape error in an entry can hide a duplicate until it is fixed.
 
 The success path mints the input a planner accepts: a section's `plan()` takes the section's value carrying a type-level brand that names the section it was validated as. A hand-built entry list does not compile. A nullable section's `null` carries no brand: it holds nothing a file-only check could judge.
 
-Secret references are the exception. The `$NAME` syntax is judged per section when the run starts, because the verdict needs the document's provenance ([Trust and provenance](#trust-and-provenance)).
+A secret reference is judged twice. Its `$NAME` form and its provenance are issues of this phase, which is told who authored the document ([Trust and provenance](#trust-and-provenance)) and reads no environment. Its value waits for apply alone, which resolves the references of the sections the run applies before the first write of any section, and after the read-only preflight when the run has one.
 
 Demonstrated by: [test/engine/validate.test.ts](https://github.com/Vivswan/github-settings-as-code/blob/main/test/engine/validate.test.ts), [test/engine/orchestrate.test.ts](https://github.com/Vivswan/github-settings-as-code/blob/main/test/engine/orchestrate.test.ts), [test/sections/interaction_limits/scenarios/interaction-limits-invalid-values-and-unknown-key-rejected.yml](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/interaction_limits/scenarios/interaction-limits-invalid-values-and-unknown-key-rejected.yml).
 
@@ -167,19 +174,19 @@ flowchart TD
   whole --> out
 ```
 
-The fold is a cascade: the higher layer's value wins at every depth, and `null` is a value. Every list section is keyed by what its planner matches entries by, so a fleet `Bug` and a repository `bug` are one label. Three directives say how a keyed list meets the list below it; here the highest layer, in a run with `layering: replace`:
+The fold is a cascade: the higher layer's value wins at every depth (a label's `name` aside: [the rename rule](../operate/layering.md#the-rules)), and `null` is a value. Every list section is keyed by what its planner matches entries by, so a fleet `Bug` and a repository `bug` are one label. Three directives say how a keyed list meets the list below it; here the highest layer, in a run with `layering: replace`:
 
 ```yaml layer
-_layering: shallow          # every list section of this file, unless it says otherwise
+_layering: shallow # every list section of this file, unless it says otherwise
 labels:
-  _layering: deep           # this section only
+  _layering: deep # this section only
   entries:
     - name: bug
-      color: d73a4a         # merged field by field into the fleet's bug
+      color: d73a4a # merged field by field into the fleet's bug
     - name: wontfix
-      _remove: true         # drops the fleet's wontfix; the marker never reaches the file
+      _remove: true # drops the fleet's wontfix; the marker never reaches the file
 rulesets:
-  - name: main              # swaps the fleet's main whole, under the file's shallow
+  - name: main # swaps the fleet's main whole, under the file's shallow
     enforcement: active
 ```
 
@@ -229,7 +236,7 @@ flowchart LR
   validate["validate"]
   grant["the PAT grant prose<br>src/sections/contract/permissions.ts grantFor()"]
   gate["the mock's permission gate<br>test/e2e/mock/handlers.ts"]
-  oracle["the fuzz oracle<br>test/e2e/oracle.ts"]
+  oracle["the fuzz oracle<br>test/e2e/generators/oracle.ts"]
   routes["the mock routes<br>test/e2e/mock/routes.ts"]
   paths["test/e2e/openapi/paths.ts<br>USED_PATHS"]
   calls["the request helpers<br>src/sections/contract/requests.ts call() listAll()"]
@@ -264,7 +271,7 @@ One section declares each fact once and the rest of the system derives from it:
 
 Change the declaration and every consumer follows.
 
-Demonstrated by: [test/sections/registry.test.ts](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/registry.test.ts), [test/sections/contract.test.ts](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/contract.test.ts).
+Demonstrated by: [test/sections/registry.test.ts](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/registry.test.ts), [test/sections/contract/contract.test.ts](https://github.com/Vivswan/github-settings-as-code/blob/main/test/sections/contract/contract.test.ts).
 
 ## The multi-repo flow
 
@@ -316,6 +323,7 @@ graph TD
   flows["src/flows/"]
   engine["src/engine/"]
   sections["src/sections/"]
+  generated["src/generated/"]
   github["src/github/"]
   discovery["src/discovery/"]
   report["src/report/"]
@@ -371,11 +379,13 @@ graph TD
   engine --> types
   sections --> discovery
   sections --> engine
+  sections --> generated
   sections --> github
+  sections --> plain_data
   sections --> schema
   sections --> text
   sections --> types
-  sections --> upstream_gaps
+  generated --> upstream_gaps
   github --> io
   github --> plain_data
   discovery --> github
@@ -396,8 +406,7 @@ graph TD
   problem --> text
   schema --> sections
   schema --> types
-  upstream_gaps --> types
 ```
 <!-- END GENERATED: architecture-map -->
 
-Each section's e2e harness fragments (`mock.ts`, `generators.ts`) are test code under `test/sections/<key>/`, outside the map.
+Each section's e2e harness fragments (`mock.ts`, `generators.ts`) are test code under `test/sections/<key>/`, or a row of the family table in `test/e2e/mock/sections.ts` when the fragment is one family-factory call, outside the map.

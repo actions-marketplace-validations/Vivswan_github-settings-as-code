@@ -1,5 +1,5 @@
 /**
- * Regenerates src/upstream-gaps/index.ts WHOLESALE from the directory listing: the derivations split the gap
+ * Regenerates src/generated/upstream-gaps.ts WHOLESALE from the directory listing: the derivations split the gap
  * kinds by their `kind` field, so nothing but the file names is needed.
  *   a gap file added by hand                     -> `bun .github/scripts/gen-gaps-index.ts`
  *   graduate-upstream-gaps.ts                    -> calls regenerateIndex() itself
@@ -9,12 +9,13 @@
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { countNoun } from "../../src/text.js";
+import { runMain } from "./lib/entry.js";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const GAPS_DIR = "src/upstream-gaps";
-export const INDEX_PATH = `${GAPS_DIR}/index.ts`;
+export const INDEX_PATH = "src/generated/upstream-gaps.ts";
 
-export const NON_GAP_FILE_NAMES: ReadonlySet<string> = new Set(["index.ts", "gap.ts"]);
+const NON_GAP_FILE_NAMES: ReadonlySet<string> = new Set(["gap.ts"]);
 
 /** A stray notes.d.ts or a test must not regenerate into a phantom import. */
 export function isGapFileName(name: string): boolean {
@@ -27,12 +28,12 @@ export function isGapFileName(name: string): boolean {
 }
 
 /** "merge-queue" -> "mergeQueue": the generated import alias for a gap file. */
-export function camelCaseGapName(base: string): string {
+function camelCaseGapName(base: string): string {
   return base.replace(/-([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
 }
 
 /** The record entry for a gap file: shorthand when the alias is the base name, a quoted key otherwise. */
-export function gapEntry(base: string): string {
+function gapEntry(base: string): string {
   const alias = camelCaseGapName(base);
   return alias === base ? `${alias},` : `"${base}": ${alias},`;
 }
@@ -50,12 +51,12 @@ export function generateIndex(bases: readonly string[]): string {
   const sorted = [...bases].sort();
   const imports = [
     {
-      specifier: "./gap.js",
-      line: `import { undocumentedRoutes, type UnshippedGraphqlSdl, unshippedGraphqlSdl } from "./gap.js";`,
+      specifier: "../upstream-gaps/gap.js",
+      line: `import { undocumentedRoutes, type UnshippedGraphqlSdl, unshippedGraphqlSdl } from "../upstream-gaps/gap.js";`,
     },
     ...sorted.map((base) => ({
-      specifier: `./${base}.js`,
-      line: `import { GAP as ${camelCaseGapName(base)} } from "./${base}.js";`,
+      specifier: `../upstream-gaps/${base}.js`,
+      line: `import { GAP as ${camelCaseGapName(base)} } from "../upstream-gaps/${base}.js";`,
     })),
   ]
     .sort((a, b) => (a.specifier < b.specifier ? -1 : 1))
@@ -106,7 +107,7 @@ export const UNDOCUMENTED_ROUTES: readonly (SupplementalRoute | SpecOnlyRoute)[]
 /**
  * The SDL GitHub's GraphQL API serves but the pinned @octokit/graphql-schema
  * release lacks, each with the gap file that carries it. Consumed by
- * test/sections/graphql-queries.test.ts, which extends the published schema
+ * test/e2e/mock/graphql-schema.ts, where the published schema is extended
  * with it before validating the declared queries.
  */
 export const UNSHIPPED_GRAPHQL_SDL: readonly UnshippedGraphqlSdl[] = unshippedGraphqlSdl(GAPS);
@@ -119,10 +120,12 @@ export function regenerateIndex(): number {
   return bases.length;
 }
 
-export function indexSummary(count: number): string {
+function indexSummary(count: number): string {
   return `wrote ${INDEX_PATH} (${countNoun(count, "gap file", "gap files")})`;
 }
 
 if (import.meta.main) {
-  console.log(indexSummary(regenerateIndex()));
+  await runMain("gen-gaps-index", () => {
+    console.log(indexSummary(regenerateIndex()));
+  });
 }

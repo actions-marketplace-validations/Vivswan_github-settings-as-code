@@ -1,7 +1,9 @@
 /**
  * Plain-data normalization and secret-field scanning for outgoing payloads, transport-free on purpose: the guarantees
  * (no payload-supplied method or accessor is ever invoked, the scanned tree IS the sent tree, secret fields are masked
- * in traces) must hold independent of any transport.
+ * in traces) must hold independent of any transport. The body arrives `unknown` from the client (GitHubClient is a
+ * library export, so a caller's own object reaches it), so the document's plainness proof (engine/validate.ts) never
+ * covers this input and the scan judges every value itself.
  */
 
 import { err, ok, type Result } from "neverthrow";
@@ -34,9 +36,12 @@ class NotPlainData {
 
 function renderKeyPath(path: readonly string[]): string {
   return path
-    .map((segment, index) =>
-      /^\d+$/.test(segment) ? `[${segment}]` : index === 0 ? segment : `.${segment}`,
-    )
+    .map((segment, index) => {
+      if (/^\d+$/.test(segment)) {
+        return `[${segment}]`;
+      }
+      return index === 0 ? segment : `.${segment}`;
+    })
     .join("");
 }
 
@@ -47,9 +52,6 @@ function renderKeyPath(path: readonly string[]): string {
  * a property         -> read through its descriptor; an enumerable accessor is rejected UNREAD (a getter could sabotage globals)
  * an object's keys   -> only Object.keys are copied, so symbol and non-enumerable keys never reach the copy (array indices do)
  * a container again  -> rejected when it is one of its own ancestors (a YAML alias cycle); a sibling alias is copied twice
- * the wire           -> only the copy is sent
- *
- * A rejection is the NotPlainData the walk hands up, an instance no payload value can be.
  */
 function normalizePlainData(
   value: unknown,

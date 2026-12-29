@@ -6,51 +6,14 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { schema as published } from "@octokit/graphql-schema";
-import {
-  buildSchema,
-  extendSchema,
-  GraphQLSchema,
-  type OperationDefinitionNode,
-  parse,
-  validate,
-  visit,
-} from "graphql";
+import { type FieldNode, type OperationDefinitionNode, parse, validate, visit } from "graphql";
 import {
   GRAPHQL_BOOLEAN_TWINS,
   GRAPHQL_REVIEW_TWINS,
   GRAPHQL_STATUS_CHECK_TWINS,
-} from "../../src/sections/branches/graphql-rules.js";
+} from "../../src/sections/branches/graphql-vocabulary.js";
 import { allGraphqlOps } from "../../src/sections/registry.js";
-import type { UnshippedGraphqlSdl } from "../../src/upstream-gaps/gap.js";
-import { UNSHIPPED_GRAPHQL_SDL } from "../../src/upstream-gaps/index.js";
-
-/**
- * The published schema plus every graphql-schema gap's SDL. assumeValid skips graphql-js's schema-level validation,
- * which rejects GitHub's SDL as-is (it deprecates implementation fields whose interface fields are not deprecated).
- * Each extension is validated without the flag, so a type or field the package now ships is refused (the gap's
- * tripwire); the result is rebuilt as assumeValid for the query validation.
- */
-function schemaWithGaps(
-  gaps: readonly UnshippedGraphqlSdl[] = UNSHIPPED_GRAPHQL_SDL,
-): GraphQLSchema {
-  let schema = buildSchema(published.idl, { assumeValid: true });
-  for (const { file, sdl } of gaps) {
-    try {
-      schema = new GraphQLSchema({
-        ...extendSchema(schema, parse(sdl)).toConfig(),
-        assumeValid: true,
-      });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `the pinned @octokit/graphql-schema refuses the SDL of ${file}, so it now ships what that gap declares: ` +
-          `delete the file and regenerate the index (bun .github/scripts/gen-gaps-index.ts). ${reason}`,
-      );
-    }
-  }
-  return schema;
-}
+import { schemaWithGaps } from "../e2e/mock/graphql-schema.js";
 
 /** The single operation definition of a declared query, asserted to exist. */
 function operationOf(key: string, query: string): OperationDefinitionNode {
@@ -61,6 +24,22 @@ function operationOf(key: string, query: string): OperationDefinitionNode {
   );
   expect(operations, `${key}: a query must be a single operation`).toHaveLength(1);
   return operations[0] as OperationDefinitionNode;
+}
+
+/** The fields selected directly on the rule nodes of a `branchProtectionRules` field: where the engine reads node[twin]. */
+function ruleNodeFields(connection: FieldNode): FieldNode[] {
+  const fields: FieldNode[] = [];
+  for (const selection of connection.selectionSet?.selections ?? []) {
+    if (selection.kind !== "Field" || selection.name.value !== "nodes") {
+      continue;
+    }
+    for (const field of selection.selectionSet?.selections ?? []) {
+      if (field.kind === "Field") {
+        fields.push(field);
+      }
+    }
+  }
+  return fields;
 }
 
 describe("declared GraphQL queries", () => {
@@ -122,19 +101,12 @@ describe("declared GraphQL queries", () => {
           if (node.name.value !== "branchProtectionRules") {
             return;
           }
-          for (const selection of node.selectionSet?.selections ?? []) {
-            if (selection.kind !== "Field" || selection.name.value !== "nodes") {
-              continue;
-            }
-            for (const field of selection.selectionSet?.selections ?? []) {
-              if (field.kind === "Field") {
-                expect(
-                  field.alias,
-                  `${key} must not alias "${field.name.value}": the engine reads rule fields by their twin name`,
-                ).toBeUndefined();
-                selected.add(field.name.value);
-              }
-            }
+          for (const field of ruleNodeFields(node)) {
+            expect(
+              field.alias,
+              `${key} must not alias "${field.name.value}": the engine reads rule fields by their twin name`,
+            ).toBeUndefined();
+            selected.add(field.name.value);
           }
         },
       });

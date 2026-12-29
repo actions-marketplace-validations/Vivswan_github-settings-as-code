@@ -27,12 +27,13 @@ export function permissionForRole(role: string): string | undefined {
   return roleForPermission(permission) === role ? permission : undefined;
 }
 
-// Maps, not records: a declared permission named like a prototype member ("constructor") must
-// pass through, not resolve to Object.prototype's.
-const ROLE_FOR_PERMISSION: ReadonlyMap<string, string> = new Map([
+/** Maps, not records: a declared permission named like a prototype member ("constructor") must pass through, not resolve to Object.prototype's. */
+export const ROLE_FOR_PERMISSION: ReadonlyMap<string, string> = new Map([
   ["push", "write"],
   ["pull", "read"],
 ]);
+
+/** The GET vocabulary back to the grant's. */
 const PERMISSION_FOR_ROLE: ReadonlyMap<string, string> = new Map(
   [...ROLE_FOR_PERMISSION].map(([permission, role]) => [role, permission]),
 );
@@ -40,26 +41,23 @@ const PERMISSION_FOR_ROLE: ReadonlyMap<string, string> = new Map(
 /** The grant PUT's own vocabulary; anything else it accepts is a custom org role, named exactly as the org spelled it. */
 const STANDARD_PERMISSIONS = ["pull", "triage", "push", "maintain", "admin"] as const;
 
-/**
- * A permission the file alone shows GitHub will not take is refused at parse; a custom org role name passes.
- * The two wrong spellings hide until apply: "write" on an existing Write collaborator converges with zero drift
- * (the live role_name IS "write") while the same entry on a new one PUTs {"permission":"write"} and 422s.
- *
- *   read, write (any case)            -> the vocabulary GET reports a role in; the grant takes pull, push
- *   Push, ADMIN (a mis-cased standard) -> the lowercase form
- *   "", " push", "push\n" (block scalar) -> nothing to grant, or whitespace GitHub would not match
- *
- * One regex, so the published schema carries the same rule as a `pattern` (a pattern has no flags, hence the
- * case classes): an exact standard permission, or one line with no whitespace at either end that folds to none
- * of the seven words.
- */
+/** The spellings the custom-role arm refuses in any case: the standard permissions, which pass lowercase alone, and the GET vocabulary (see permissionError). */
 const REFUSED_FOLDED = [...STANDARD_PERMISSIONS, ...PERMISSION_FOR_ROLE.keys()];
+
+/** A case class per letter, since a published-schema `pattern` has no flags. */
 const caseless = (word: string) => [...word].map((c) => `[${c.toUpperCase()}${c}]`).join("");
+
+/** One regex, so the published schema carries the same rule as a `pattern`: a standard permission, or one non-blank line that is no refused spelling. */
 const PERMISSION_PATTERN = new RegExp(
   `^(?:${STANDARD_PERMISSIONS.join("|")}|(?!(?:${REFUSED_FOLDED.map(caseless).join("|")})$)\\S(?:.*\\S)?)$`,
 );
 
-/** Every suggested fix is one the pattern accepts, so a reader never chases a second refusal. */
+/**
+ * The refusal of a permission the file alone shows GitHub will not take; a custom org role name passes. The GET
+ * vocabulary hides until apply: "write" on an existing Write collaborator converges with zero drift (the live
+ * role_name IS "write") while the same entry on a new one PUTs {"permission":"write"} and 422s. Every suggested
+ * fix is one the pattern accepts, so a reader never chases a second refusal.
+ */
 function permissionError(declared: string): string {
   const options = `${STANDARD_PERMISSIONS.map((p) => `"${p}"`).join(", ")}, or a custom org role name`;
   const shown = JSON.stringify(declared);
@@ -88,19 +86,6 @@ function permissionError(declared: string): string {
 export const PermissionSchema = z.string().regex(PERMISSION_PATTERN, {
   error: (issue: { input: unknown }) => permissionError(String(issue.input)),
 });
-
-/**
- * The GET reports this enum and the PATCH accepts nothing else, so a declared custom org role can never be
- * verified on (or set on) a pending invitation; the PUT applies it once accepted. The e2e mock's stored
- * invitations must stay inside it; a lockstep test pins it to GitHub's OpenAPI descriptor.
- */
-export const INVITATION_ROLES: ReadonlySet<string> = new Set([
-  "read",
-  "write",
-  "maintain",
-  "triage",
-  "admin",
-]);
 
 /**
  * The permission a live role reads back as, for a snapshot. A role no declaration plans as ("push" in a

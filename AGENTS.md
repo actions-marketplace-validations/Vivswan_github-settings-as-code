@@ -24,22 +24,34 @@ GitHub Settings as Code: GitHub Action applying declarative repository settings:
 
 ## Toolchain
 
-- bun: `bun install`, `bun test`, `bun run <script>` (scripts in `package.json`)
+- bun: `bun install`, `bun run <script>` (scripts in `package.json`)
 - `.bun-version` is managed by sync; pin another version in a repo-owned workflow's version input, not in the dotfile.
+- `biome.json` is managed by sync and holds the fleet's lint floor; the repository's own biome settings and per-path exceptions go in `biome.local.jsonc`.
 
 ## Repository-specific guidance
 
 <!-- Add project-specific instructions below the END marker; they are this repository's own and survive every sync. -->
 <!-- END REPO-PLATFORM MANAGED -->
 
-Code is the source of truth: this section holds only the rules and the decisions a reader could not recover from the code. The mechanics (toolchain, generated output, tests, releases) are in CONTRIBUTING.md.
+Code is the source of truth: this section holds only the guidelines and the decisions a reader could not recover from the code. The mechanics (toolchain, generated output, tests, releases) are in CONTRIBUTING.md.
 
-### Hard rules
+### Guidelines
 
-- Generated artifacts are regenerated, never hand-edited; `.github/scripts/generated.ts` is the one list of them.
+These are guidelines, not laws: each holds until a situation shows it should not.
+When one seems wrong for a case, or two pull apart, stop and ask the owner: name the guideline, the exception, and the reason.
+An exception the owner agrees to is recorded on the guideline's own line, with its reason.
+Never take an exception silently, and never apply a guideline against the evidence without asking.
+
+- Generated artifacts are regenerated, never hand-edited; `.github/scripts/generated.ts` is the one list of them, and whole-file generated TypeScript lives under `src/generated/`.
 - `lib/index.js`, `lib/settings.schema.json`, and `lib/pkg/` are built, never committed on main.
-- Every GitHub list call goes through `listAll()` or `listAllEnveloped()`, and every API error through `call()`/`failureFor()`, so the permission policy holds (`src/sections/contract/requests.ts`).
-- What can be known wrong from the settings file alone is refused when the file is parsed, naming the key and the fix, never discovered at apply time: GET-only fields, enum violations, contradictory key pairs, unknown keys in a closed GitHub shape. Open passthrough shapes keep unknown keys and note them at check time when GitHub does not echo them back.
+- Every section read and write goes through `src/sections/contract/requests.ts` (`listAll()`/`listAllEnveloped()` for lists, `call()`/`failureFor()` for errors), so the permission policy holds. The raw client is for callers outside the sections' reach: `src/github/` and `src/discovery/`, which the layering keeps off the sections import, and `src/report/issue-report.ts`, whose warnings land in public logs and so never carry the slug, the path, or the API message the shared renderer embeds.
+- What is cheaply known wrong from the settings file or the run inputs alone is refused when the file is parsed, naming the key and the fix:
+  GET-only fields, enum violations, contradictory key pairs, unknown keys in a closed GitHub shape.
+  GitHub's own validation is not rebuilt to refuse earlier: what only GitHub can judge, GitHub refuses at apply.
+  A late refusal is fine, a silent one is not. Every refusal, early or late, names the key, the target, and the reason.
+  Healing is for state this action owns: GitHub's repository settings, which apply converges toward what the settings file declares;
+  the settings file and the inputs are the user's and are never healed from GitHub or repaired by the parser.
+  Open passthrough shapes keep unknown keys and note them at check time when GitHub does not echo them back.
 - The import layering of `src/` is declared in `architecture.yml`; a new cross-layer import is a deliberate edit to that file.
 - A type a section module exposes is exported from its home module, or the bundled declarations cannot reach it and the package-smoke job fails.
 - New sections and endpoints ship with e2e scenarios.
@@ -49,12 +61,13 @@ Code is the source of truth: this section holds only the rules and the decisions
 ### Decisions a reader would otherwise reverse
 
 - A flat `src/sections/<key>/` directory means repository scope, permanently; org/user scopes arrive as sibling scope directories with their own document, keys, and registry (the ":" reservation in `src/sections/registry.ts`).
-- The section directory is the unit of work; its prose is `docs/sections/<key>.docs.yml`.
+- The section directory is the unit of work; its prose is `docs/sections/<key>.docs.yml`. A section whose mock fragment or snapshot row is one family-factory call keeps it in the family table (FRAGMENTS in test/e2e/mock/sections.ts, FAMILY_ROWS in test/sections/snapshot-row-families.ts), not in a one-call file in its directory.
 - `src/upstream-gaps/` holds one file per GitHub feature an upstream artifact lags; `gap.ts` states how each kind graduates.
 - The layered fold is a CSS-like cascade in which `null` is a value: GitHub's EMPTY or OFF state, not CSS `unset`. docs/operate/layering.md owns the rules, including the two CSS has no analogue for.
 
 ### Releases
 
 - The `release` job in ci.yml stays out of all-green's `needs`, so a release only happens from a green main.
-- Every consumable ref points at a packaged commit off main, and a pointer only ever moves forward along main; no tag ever lands on main.
-- The npm package publishes from the release hooks through trusted publishing; docs/reference/library.md states the versioning rules.
+- Every consumable ref points at a packaged commit off main, and a pointer only ever moves forward along main; no tag a user can pin lands on main.
+- `source-vX.Y.Z` marks a release merge on main: release-please creates it and finds its previous release by it. The release hook checks it and never writes one.
+- The npm package publishes through the platform's npm module (the trusted publisher's workflow is `ci.yml`); docs/reference/library.md states the versioning rules.

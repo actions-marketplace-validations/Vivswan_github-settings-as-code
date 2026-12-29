@@ -8,12 +8,8 @@
 import { ok } from "neverthrow";
 import { z } from "zod";
 import type { EndpointDecl } from "../contract/endpoints.js";
-import {
-  exactName,
-  type ListComparable,
-  type ListWrite,
-  listSection,
-} from "../shared/list-section.js";
+import { exactName, type ListComparable, type ListWrite } from "../shared/list/decl.js";
+import { listSection } from "../shared/list/section.js";
 import { WebhookConfig } from "./schema.js";
 
 const LiveHook = z.looseObject({
@@ -125,6 +121,17 @@ export const webhooksSection = listSection({
       };
     }
     return null;
+  },
+  reported: {
+    type: true,
+    id: true,
+    updated_at: true,
+    created_at: true,
+    url: true,
+    test_url: true,
+    ping_url: true,
+    deliveries_url: true,
+    last_response: true,
   },
   // Undeclared hooks are kept by default: integrations own their hooks, and deleting one silently
   // would break a service nobody named in this file.

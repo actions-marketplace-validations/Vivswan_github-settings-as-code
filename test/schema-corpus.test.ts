@@ -5,16 +5,19 @@ import { Ajv, type ValidateFunction } from "ajv";
 import addFormats from "ajv-formats";
 import { parse } from "yaml";
 import { validateSectionShapes } from "../src/engine/validate.js";
-import { SECTION_KEYS } from "../src/schema.js";
-import { genSettings } from "./e2e/generators.js";
-import { Rng } from "./e2e/prng.js";
-import { collectYmlFiles, scenarioRoots } from "./e2e/schema.js";
+import { SECTION_KEYS, type SectionKey } from "../src/schema.js";
+import { Rng } from "./e2e/generators/prng.js";
+import { forEachSeed } from "./e2e/generators/seed-property.js";
+import { genSettings } from "./e2e/generators/settings.js";
+import { collectYmlFiles, scenarioRoots } from "./e2e/scenario.js";
 import { ROOT } from "./root.js";
 import { readSettingsSchema } from "./settings-schema.js";
 
 interface CorpusDoc {
   /** Where the fragment came from ("labels-apply-converges.yml settings"). */
   label: string;
+
+  /** The settings document the fragment holds. */
   doc: Record<string, unknown>;
 }
 
@@ -28,6 +31,10 @@ const FRAGMENT_KINDS = [
   "repos.<slug>.settings",
   "repos.<slug>.expect.snapshot",
 ] as const;
+
+/** The seeds every section's generated documents keep covering on each run. */
+const GENERATED_SEEDS = [1, 2, 3, 4, 5];
+
 type FragmentKind = (typeof FRAGMENT_KINDS)[number];
 
 /** A curated fragment remembers its file and kind, so the loader guards derive from what was collected, not from side bookkeeping. */
@@ -62,8 +69,8 @@ function independentYmlListing(roots: readonly string[]): string[] {
 }
 
 /**
- * Every settings fragment in the curated scenarios, walked by the same collectYmlFiles the scenario loader uses; each root is asserted non-empty so a
- * renamed directory fails here instead of shrinking the corpus.
+ * Every settings fragment in the curated scenarios, walked by the same collectYmlFiles the scenario loader uses;
+ * each root is asserted non-empty so a renamed directory fails here instead of shrinking the corpus.
  */
 function scenarioDocs(): CorpusDoc[] {
   const roots = scenarioRoots();
@@ -134,7 +141,7 @@ function scenarioDocs(): CorpusDoc[] {
     }
   }
   // Derived from the collected fragments rather than a pinned count, so adding a scenario never edits this
-  // file. The scenario schema requires `settings` unless the file carries `settings_raw` (test/e2e/schema.ts),
+  // file. The scenario schema requires `settings` unless the file carries `settings_raw` (test/e2e/scenario.ts),
   // so every walked file contributed a fragment or is a raw-text scenario, and every kind has a witness.
   const contributing = new Set(docs.map((fragment) => fragment.file));
   const dropped = files.filter((file) => !contributing.has(file) && !rawTextScenarios.has(file));
@@ -146,25 +153,15 @@ function scenarioDocs(): CorpusDoc[] {
   return docs;
 }
 
-/** Seeded generator output, shape-valid by construction, so schema and runtime must BOTH accept every one. */
-function generatedDocs(): CorpusDoc[] {
-  const docs: CorpusDoc[] = [];
-  for (const key of SECTION_KEYS) {
-    for (let seed = 1; seed <= 5; seed++) {
-      docs.push({
-        label: `generated ${key} seed ${seed}`,
-        doc: { [key]: genSettings(new Rng(seed), key) },
-      });
-    }
-  }
-  return docs;
+/** One seeded generator document, shape-valid by construction, so schema and runtime must BOTH accept it. */
+function generatedDoc(key: SectionKey, seed: number): CorpusDoc {
+  return {
+    label: `generated ${key} seed ${seed}`,
+    doc: { [key]: genSettings(new Rng(seed), key) },
+  };
 }
 
-/**
- * The deliberate schema-vs-runtime disagreements; anything else fails.
- *   schema-looser   -> a runtime invariant the schema does not carry (a cross-field superRefine, an open closedSurface); the run rejects upfront
- *   schema-stricter -> would reject documents the action applies; none are tolerated (a deferral enum hit needs a decision, not an entry)
- */
+/** The deliberate schema-vs-runtime disagreements, every one schema-looser (a runtime invariant the schema does not carry, rejected upfront); schema-stricter would reject documents the action applies, so none is tolerated, and anything unlisted fails. */
 const KNOWN_DIVERGENCES: Record<string, string> = {
   "actions-selected-contradiction-rejected.yml settings":
     "schema-looser: the allowed_actions/selected_actions contradiction is a superRefine (cross-field), rejected at runtime upfront",
@@ -179,11 +176,6 @@ const KNOWN_DIVERGENCES: Record<string, string> = {
     "schema-looser: the at-most-10 pinned entries cap is a superRefine counting pinned: true across the array, which JSON Schema cannot count",
   "branches-wildcard-untranslatable-key-rejected.yml settings":
     "schema-looser: the wildcard-entry key sweep is a superRefine over the section's GraphQL translation tables (branches.ts); protection stays an open passthrough mapping in the schema",
-  "secret-scanning-patterns-uncompilable-regex-rejected.yml settings":
-    "schema-looser: the regex fields' syntax check is a superRefine that first translates the PCRE-only forms Hyperscan accepts (compilable-form.ts), which no JSON Schema keyword does; " +
-    "`format: regex` would be a flagless new RegExp that also rejects a `\\Z` anchor after another character, refusing a delimiter Hyperscan holds, so the fields stay plain strings in the schema",
-  "branches-get-response-copied-rejected.yml settings":
-    "schema-looser: the GET-only key sweep is a recursive superRefine over the passthrough protection mapping (branches/schema.ts), which JSON Schema cannot express; the published schema types the two structured controls but forbids no key",
   "repository-get-only-key-rejected.yml settings":
     "schema-looser: the GET-only key refusal is a superRefine over the repository passthrough mapping, which stays open in the schema for the PATCH fields GitHub adds later",
   "code-scanning-default-setup-get-only-key-rejected.yml settings":
@@ -203,48 +195,76 @@ const KNOWN_DIVERGENCES: Record<string, string> = {
     "schema-looser: the same literal-value refusal, in a section the sections input excludes",
 };
 
+/** What the two validators say about one document: they agree, the label is a known divergence, or the disagreement line. */
+type Verdict = { kind: "agree" } | { kind: "known" } | { kind: "disagreement"; line: string };
+
+/** The verdict on `doc`; a known divergence is held to the schema being the looser side. */
+function verdictOn(
+  label: string,
+  doc: Record<string, unknown>,
+  validate: ValidateFunction,
+): Verdict {
+  const schemaAccepts = validate(doc) === true;
+  const runtimeAccepts = !("error" in validateSectionShapes(doc, label));
+  if (label.startsWith("generated ") && !(schemaAccepts && runtimeAccepts)) {
+    // Shape-valid by construction, so a rejection by either side is a break in that validator, not a divergence to tolerate.
+    return {
+      kind: "disagreement",
+      line: `${label}: a generated document must be accepted by both (schema ${schemaAccepts}, runtime ${runtimeAccepts})`,
+    };
+  }
+  if (schemaAccepts === runtimeAccepts) {
+    return { kind: "agree" };
+  }
+  if (KNOWN_DIVERGENCES[label] !== undefined) {
+    // A KNOWN divergence must stay schema-looser: the reverse would reject documents the action applies.
+    expect(
+      schemaAccepts,
+      `${label}: expected the schema to be the looser side (${KNOWN_DIVERGENCES[label]})`,
+    ).toBe(true);
+    return { kind: "known" };
+  }
+  const schemaVerdict = schemaAccepts ? "accepts" : "REJECTS";
+  const runtimeVerdict = runtimeAccepts ? "accepts" : "REJECTS";
+  const errors = schemaAccepts ? "" : ` (${JSON.stringify(validate.errors?.slice(0, 2))})`;
+  return {
+    kind: "disagreement",
+    line: `${label}: schema ${schemaVerdict} but runtime ${runtimeVerdict}${errors}`,
+  };
+}
+
 describe("published schema agrees with the runtime over the corpus", () => {
   const ajv = new Ajv({ strict: false, allErrors: true });
   const add = (addFormats as unknown as { default?: typeof addFormats }).default ?? addFormats;
   (add as typeof addFormats)(ajv);
   const validate: ValidateFunction = ajv.compile(readSettingsSchema());
 
-  test("every scenario fragment and generated document gets one verdict", () => {
+  test("every scenario fragment gets one verdict", () => {
     const disagreements: string[] = [];
     const staleAllowlist = new Set(Object.keys(KNOWN_DIVERGENCES));
-    for (const { label, doc } of [...scenarioDocs(), ...generatedDocs()]) {
-      const schemaAccepts = validate(doc) === true;
-      const runtimeAccepts = !("error" in validateSectionShapes(doc, label));
-      if (label.startsWith("generated ") && !(schemaAccepts && runtimeAccepts)) {
-        // Shape-valid by construction, so a rejection by either side is a break in that validator, not a divergence to tolerate.
-        disagreements.push(
-          `${label}: a generated document must be accepted by both (schema ${schemaAccepts}, runtime ${runtimeAccepts})`,
-        );
-        continue;
-      }
-      if (schemaAccepts === runtimeAccepts) {
-        continue;
-      }
-      if (KNOWN_DIVERGENCES[label] !== undefined) {
+    for (const { label, doc } of scenarioDocs()) {
+      const verdict = verdictOn(label, doc, validate);
+      if (verdict.kind === "known") {
         staleAllowlist.delete(label);
-        // A KNOWN divergence must stay schema-looser: the reverse would reject documents the action applies.
-        expect(
-          schemaAccepts,
-          `${label}: expected the schema to be the looser side (${KNOWN_DIVERGENCES[label]})`,
-        ).toBe(true);
         continue;
       }
-      const schemaVerdict = schemaAccepts ? "accepts" : "REJECTS";
-      const runtimeVerdict = runtimeAccepts ? "accepts" : "REJECTS";
-      const errors = schemaAccepts ? "" : ` (${JSON.stringify(validate.errors?.slice(0, 2))})`;
-      disagreements.push(
-        `${label}: schema ${schemaVerdict} but runtime ${runtimeVerdict}${errors}`,
-      );
+      if (verdict.kind === "disagreement") {
+        disagreements.push(verdict.line);
+      }
     }
     expect(disagreements, disagreements.join("\n")).toEqual([]);
     expect(
       [...staleAllowlist],
       "KNOWN_DIVERGENCES entries no corpus document witnesses - delete them",
     ).toEqual([]);
+  });
+
+  test("every generated document is accepted by both validators", () => {
+    for (const key of SECTION_KEYS) {
+      forEachSeed(GENERATED_SEEDS, (seed) => {
+        const { label, doc } = generatedDoc(key, seed);
+        expect(verdictOn(label, doc, validate)).toEqual({ kind: "agree" });
+      });
+    }
   });
 });

@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { executePlan } from "../../../src/engine/execute.js";
 import { validateSectionShapes } from "../../../src/engine/validate.js";
-import type { GitHubClient } from "../../../src/github/api.js";
-import { describeProblem } from "../../../src/problem.js";
+import type { ClientAnswer, GitHubClient } from "../../../src/github/api.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import type { SectionFailure } from "../../../src/sections/contract/errors.js";
-import { type SectionInput, sectionGrant } from "../../../src/sections/contract/module.js";
+import { sectionGrant } from "../../../src/sections/contract/operations.js";
 import {
   type OnMissingPermission,
   planContext,
@@ -17,14 +17,10 @@ import {
   PATCH_FIELDS,
   RepositoryConfig,
 } from "../../../src/sections/repository/schema.js";
-import { MockApi } from "../../mock-api.js";
+import { MockApi, withListing } from "../../mock-api.js";
 import { provePlanIdempotent } from "../plan-idempotence.js";
 import { deniedDetail, REPO, SectionFailed, unwrap } from "../section-run.js";
-import { validatedInput } from "../validated-input.js";
-
-function shapeError(doc: Record<string, unknown>, sourceLabel: string): string | null {
-  return validateSectionShapes(doc, sourceLabel).match(() => null, describeProblem);
-}
+import { shapeError, validatedInput } from "../validated-input.js";
 
 const GET = "GET /repos/o/r";
 const TOOLS = { resolveSecret: () => "" };
@@ -79,6 +75,23 @@ const echo = (fields: Record<string, unknown>) => ({
   "GRAPHQL UpdateRepositoryFeatures": { data: { updateRepository: { repository: fields } } },
 });
 
+/** What a toggle's GET answers, as GitHub does: an off toggle 404s, except private vulnerability reporting, which answers `{enabled}` either way. */
+function toggleRead(feature: string, enabled: boolean): ClientAnswer<unknown> {
+  const off = { error: { status: 404, message: "Not Found", body: "" } } as const;
+  switch (feature) {
+    case "vulnerability-alerts":
+      return enabled ? { data: null } : off;
+    case "automated-security-fixes":
+      return enabled ? { data: { enabled: true, paused: false } } : off;
+    case "private-vulnerability-reporting":
+      return { data: { enabled } };
+    case "immutable-releases":
+      return enabled ? { data: { enabled: true, enforced_by_owner: false } } : off;
+    default:
+      return off;
+  }
+}
+
 /** A stateful fake of the repository API: each toggle GET answers as GitHub does, and the write-only LFS pair is stored nowhere. */
 function liveRepo(seed: {
   repo?: Record<string, unknown>;
@@ -88,8 +101,7 @@ function liveRepo(seed: {
   const repo: Record<string, unknown> = { topics: [], ...seed.repo };
   const toggles: Record<string, boolean> = { ...seed.toggles };
   const feature = seed.features ?? { hasSponsorshipsEnabled: false, issueCreationPolicy: "ALL" };
-  const off = { error: { status: 404, message: "Not Found", body: "" } } as const;
-  return {
+  return withListing({
     writes: [],
     async tryRequest(method, path, payload) {
       const body = payload as Record<string, unknown>;
@@ -111,19 +123,7 @@ function liveRepo(seed: {
         toggles[feature] = method === "PUT";
         return { data: null };
       }
-      const enabled = toggles[feature] === true;
-      switch (feature) {
-        case "vulnerability-alerts":
-          return enabled ? { data: null } : off;
-        case "automated-security-fixes":
-          return enabled ? { data: { enabled: true, paused: false } } : off;
-        case "private-vulnerability-reporting":
-          return { data: { enabled } };
-        case "immutable-releases":
-          return enabled ? { data: { enabled: true, enforced_by_owner: false } } : off;
-        default:
-          return off;
-      }
+      return toggleRead(feature, toggles[feature] === true);
     },
     async tryGraphql(op, variables) {
       if (op.name === "RepositoryFeatures") {
@@ -139,7 +139,7 @@ function liveRepo(seed: {
       }
       return { data: { updateRepository: { repository: { ...feature } } } };
     },
-  };
+  });
 }
 
 describe("normalizeTopics", () => {
@@ -207,6 +207,87 @@ describe("repository", () => {
     ]);
     expect(result.ops.map((op) => op.role)).toEqual(["update"]);
   });
+
+  const SECRET_SCANNING_ON = { secret_scanning: { status: "enabled" } } as const;
+  const PAIR_FIX =
+    "so if GitHub keeps only one of them check reports the other as drift on every run. Remove private or visibility from the settings file";
+
+  test.each<[what: string, declared: Desired, notes: string[], drift: string[]]>([
+    [
+      "private: true beside visibility: public",
+      { private: true, visibility: "public" },
+      [
+        `repository.private: true contradicts repository.visibility: "public", which means private: false, ${PAIR_FIX}`,
+      ],
+      ["repository.private: true != false"],
+    ],
+    [
+      "private: false beside visibility: private",
+      { private: false, visibility: "private" },
+      [
+        `repository.private: false contradicts repository.visibility: "private", which means private: true, ${PAIR_FIX}`,
+      ],
+      ['repository.visibility: "private" != "public"'],
+    ],
+    [
+      "private: false beside visibility: internal",
+      { private: false, visibility: "internal" },
+      [
+        `repository.private: false contradicts repository.visibility: "internal", which means private: true, ${PAIR_FIX}`,
+      ],
+      ['repository.visibility: "internal" != "public"'],
+    ],
+    [
+      "control: private: true agrees with visibility: private",
+      { private: true, visibility: "private" },
+      [],
+      ["repository.private: true != false", 'repository.visibility: "private" != "public"'],
+    ],
+    [
+      "control: private: true agrees with visibility: internal",
+      { private: true, visibility: "internal" },
+      [],
+      ["repository.private: true != false", 'repository.visibility: "internal" != "public"'],
+    ],
+    [
+      "control: private: false agrees with visibility: public",
+      { private: false, visibility: "public" },
+      [],
+      [],
+    ],
+    [
+      "security_and_analysis: null",
+      { security_and_analysis: null },
+      [
+        "repository.security_and_analysis: null names no feature to turn off, so check reports drift while the live repository has the mapping, and if GitHub ignores the null no apply clears it. " +
+          'Remove the key, or write each feature\'s status ("enabled" or "disabled") instead',
+      ],
+      [
+        'repository.security_and_analysis: expected empty, live has {"secret_scanning":{"status":"enabled"}}',
+      ],
+    ],
+    [
+      "control: a declared security_and_analysis mapping",
+      { security_and_analysis: SECRET_SCANNING_ON },
+      [],
+      [],
+    ],
+  ])(
+    "a private/visibility pair that contradicts, and a null security_and_analysis, still parse and are noted with the fix, since the drift line names neither the cause nor the way out (%s)",
+    async (_what, declared, notes, drift) => {
+      // plan() takes its input through the validator, so a row the parse refused would fail here naming the refusal.
+      const api = new MockApi({
+        [GET]: {
+          data: { private: false, visibility: "public", security_and_analysis: SECRET_SCANNING_ON },
+        },
+      });
+      const result = await plan(api, declared);
+      expect({ notes: result.notes, drift: result.ops.flatMap((op) => op.drift) }).toEqual({
+        notes,
+        drift,
+      });
+    },
+  );
 
   test.each([
     ["vulnerability-alerts", { enabled: true }],
@@ -742,7 +823,7 @@ describe("repository snapshot", () => {
     const api = liveRepo({
       repo: {
         id: 500,
-        node_id: "R_kgDOHdPQ2A",
+        node_id: "R_kgDNAfQ",
         name: "r",
         full_name: "o/r",
         owner: { login: "o", id: 9 },
@@ -1044,7 +1125,7 @@ describe("repository parse refusals", () => {
     [
       "a merge message outside the vocabulary",
       { merge_commit_title: "PR_TITLE", merge_commit_message: "COMMIT_MESSAGES" },
-      'repository.merge_commit_message: "COMMIT_MESSAGES" is not a merge_commit_message value; use "PR_BODY", "BLANK", "PR_TITLE"',
+      'repository.merge_commit_message: "COMMIT_MESSAGES" is not a merge_commit_message value; use "PR_BODY", "PR_TITLE", "BLANK"',
     ],
   ])(
     "commit message defaults: %s is refused at parse instead of as GitHub's 422 at apply",
@@ -1169,7 +1250,7 @@ describe("repository parse refusals", () => {
 
   test.each<[string, Record<string, unknown>]>([
     [
-      "security_and_analysis: null, which the PATCH body documents",
+      "security_and_analysis: null, which the PATCH body documents and the plan notes",
       { security_and_analysis: null },
     ],
     [

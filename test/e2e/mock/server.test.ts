@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { GitHubApi } from "../../../src/github/api.js";
 import { maskRegistry } from "../../../src/io.js";
-import { endpointPermission } from "../../../src/sections/contract/module.js";
+import { endpointPermission } from "../../../src/sections/contract/operations.js";
 import { allEndpoints, SECTIONS } from "../../../src/sections/registry.js";
 import { TEAM_REPOSITORY_MEDIA_TYPE } from "../../sections/teams/mock.js";
 import { ADMIN_OWNER as OWNER, ADMIN_REPO as REPO } from "../constants.js";
+import type { Scenario } from "../scenario.js";
 import { assertFaultKeys } from "./chaos.js";
 import { RAW_CONTENTS_ACCEPT } from "./core-paths.js";
 import { declaredStatuses, statusAllowed } from "./dispatch.js";
 import { assertHandlerCompleteness } from "./handlers.js";
-import { startMockServer } from "./server.js";
+import { type ServerOptions, startMockServer } from "./server.js";
 import {
   AUTH,
   call,
@@ -51,8 +52,9 @@ describe("pagination slicing", () => {
   test.each<[number, Record<string, string>, number | undefined, number]>([
     [100, { per_page: "100", page: "1" }, undefined, 100], // the 100-boundary: a full page
     [100, { per_page: "100", page: "2" }, undefined, 0], // then an empty one
-    [150, {}, undefined, 100], // an absent query defaults per_page to 100 and page to 1
-    [150, { per_page: "0", page: "-1" }, undefined, 100], // an invalid query takes the same defaults
+    [150, {}, undefined, 30], // an absent query takes GitHub's defaults: per_page 30, page 1
+    [150, { per_page: "0", page: "-1" }, undefined, 30], // an invalid query takes the same defaults
+    [150, { per_page: "500" }, undefined, 100], // GitHub clamps per_page to 100 on every list
     [40, { per_page: "100", page: "1" }, 30, 30], // the cap clamps an oversized per_page
     [40, { per_page: "100", page: "2" }, 30, 10], // and paginates by the clamped size
     [40, { per_page: "10", page: "1" }, 30, 10], // a per_page under the cap stands
@@ -72,6 +74,94 @@ describe("pagination slicing", () => {
     expect(first).toHaveLength(100);
     expect(second).toHaveLength(0);
     expect(h.requests.map((r) => r.query)).toEqual(["per_page=100&page=1", "per_page=100&page=2"]);
+  });
+
+  // GitHub announces the next page in the Link header, which is the one signal the client's walk reads.
+  test("a page with more behind it carries GitHub's Link header, the request's own URL with page advanced", async () => {
+    const h = await start(
+      scenario({
+        live_state: { labels: { generate: { count: 150, prefix: "gen", color: "ededed" } } },
+      }),
+    );
+    const first = await call(h, "GET", `${labelsPath}?per_page=100&page=1`);
+    expect(first.headers.get("link")).toBe(
+      `<${h.url}${labelsPath}?per_page=100&page=2>; rel="next"`,
+    );
+    const second = await call(h, "GET", `${labelsPath}?per_page=100&page=2`);
+    expect(second.headers.get("link")).toBeNull();
+  });
+
+  test("an exactly full page with nothing behind it announces no next page", async () => {
+    const h = await start(
+      scenario({
+        live_state: { labels: { generate: { count: 100, prefix: "gen", color: "ededed" } } },
+      }),
+    );
+    const only = await call(h, "GET", `${labelsPath}?per_page=100&page=1`);
+    expect(only.headers.get("link")).toBeNull();
+    expect(await jsonArray(only)).toHaveLength(100);
+  });
+
+  test("the real client walks a two-page listing against the mock and concatenates it in order", async () => {
+    const h = await start(
+      scenario({
+        live_state: { labels: { generate: { count: 150, prefix: "gen", color: "ededed" } } },
+      }),
+    );
+    const api = new GitHubApi({
+      token: "e2e-token",
+      io: silentTrace,
+      baseUrl: h.url,
+      retryBaseMs: 1,
+    });
+    const result = await api.tryList(labelsPath);
+    const names =
+      "data" in result
+        ? result.data.flatMap((page) => (page as { name: string }[]).map((l) => l.name))
+        : [];
+    expect(names).toEqual(Array.from({ length: 150 }, (_, i) => `gen-${i + 1}`));
+    expect(h.requests.map((r) => r.query)).toEqual(["per_page=100&page=1", "per_page=100&page=2"]);
+  });
+});
+
+describe("a single-repo run serves one repository", () => {
+  // GitHub answers 404 for a repository the token cannot see; a mock serving it would hide a request built on the wrong slug.
+  // A repository may itself be named "repos", so the addressed pair is the route's own parameters, not a scan for the word.
+  test.each(["/repos/someone-else/not-this-repo/labels", "/repos/someone-else/repos/labels"])(
+    "another repository's path %s answers 404 and writes nothing",
+    async (foreign) => {
+      const h = await start(
+        scenario({ live_state: { labels: [{ name: "bug", color: "d73a4a" }] } }),
+      );
+      const read = await call(h, "GET", foreign);
+      expect([read.status, await json(read)]).toEqual([404, { message: "Not Found" }]);
+      const write = await call(h, "POST", foreign, { body: { name: "stray", color: "ededed" } });
+      expect([write.status, await json(write)]).toEqual([404, { message: "Not Found" }]);
+      const own = await jsonArray(await call(h, "GET", labelsPath));
+      expect(own.map((label) => label.name)).toEqual(["bug"]);
+    },
+  );
+
+  // GitHub matches a slug whatever its case, so the same repository spelled another way is not a foreign one.
+  test("the repository's own path in another case is served", async () => {
+    const h = await start(scenario({ live_state: { labels: [{ name: "bug", color: "d73a4a" }] } }));
+    const own = await call(h, "GET", `/repos/${OWNER.toUpperCase()}/${REPO.toUpperCase()}/labels`);
+    expect(own.status).toBe(200);
+    expect((await jsonArray(own)).map((label) => label.name)).toEqual(["bug"]);
+  });
+});
+
+describe("variable create", () => {
+  // GitHub refuses a second variable under one name; a mock that stored both would let a create-instead-of-update bug converge.
+  test("a second create under one name answers 409 and stores nothing", async () => {
+    const h = await start(scenario());
+    const path = `/repos/${OWNER}/${REPO}/actions/variables`;
+    const first = await call(h, "POST", path, { body: { name: "A", value: "1" } });
+    const second = await call(h, "POST", path, { body: { name: "a", value: "2" } });
+    expect([first.status, second.status]).toEqual([201, 409]);
+    expect((await json(second)).message).toBe("Already exists - Variable already exists");
+    const listed = (await json(await call(h, "GET", path))).variables;
+    expect(listed).toEqual([expect.objectContaining({ name: "A", value: "1" })]);
   });
 });
 
@@ -238,263 +328,344 @@ describe("denial style bodies", () => {
 });
 
 describe("denial barrier", () => {
-  test("a read-grade mask + fail policy + denied write is NOT a violation (preflight only proves reads)", async () => {
-    // issues:read passes the list READ, so preflight (fail policy) succeeds: it proves only reads.
-    // The engine then legitimately sends the create, which the barrier must not read as broken sequencing.
-    const h = await start(scenario({ token_permissions: { issues: "read" } }));
-    const read = await call(h, "GET", labelsPath);
-    expect(read.status).toBe(200);
-    const write = await call(h, "POST", labelsPath, { body: { name: "x" } });
-    expect(write.status).toBe(403);
-    expect(h.violations).toHaveLength(0);
+  /** The violation the barrier raises for a write that follows a fatal denied read of the same target and section. */
+  const aborted = (
+    write: string,
+    section: string,
+    posture: "denied" | "absent",
+    style: 403 | 404 | "fine_grained",
+  ): string =>
+    `write to ${write} reached the server after a fatal denied read in the same target+section; the engine's section loop should have aborted at that read (section "${section}" has the "${posture}" 404 posture, style ${style})`;
+
+  const repoPath = `/repos/${OWNER}/${REPO}`;
+  const envPath = `/repos/${OWNER}/${REPO}/environments/prod`;
+  const describeRepo = { description: "x" };
+  /** One explicit multi-run target the token cannot administer, under the given private-repos input. */
+  const unreadable = (target: string, privateRepos: "redact" | "show"): Partial<Scenario> => ({
+    inputs: { on_missing_permission: "fail", private_repos: privateRepos },
+    repos: {
+      [target]: {
+        settings: { repository: { has_issues: true } },
+        permissions: { administration: "none" },
+      },
+    },
   });
 
-  test("a denied write to an 'absent'-semantics section under fine_grained is NOT a violation", async () => {
-    const h = await start(scenario({ token_permissions: { environments: "none" } }));
-    await call(h, "PUT", `/repos/${OWNER}/${REPO}/environments/prod`, { body: {} });
-    expect(h.violations).toHaveLength(0);
-  });
-
-  test("a denied write to a 'denied'-semantics section under the WARN policy is NOT a violation", async () => {
-    // Under warn there is no preflight (orchestrate gates it on fail), so a "denied"-semantics
-    // section whose first apply op is a write legitimately sends it and takes the 403.
-    const h = await start(
-      scenario({
+  type Step = [method: string, path: string, body?: unknown];
+  /**
+   * The whole log shape a row pins: every logged request as "METHOD path", every response status, and every logged
+   * deniedBy, all in request order, then the violations the run collected.
+   */
+  type Outcome = {
+    requests: string[];
+    statuses: number[];
+    deniedBy: (string | undefined)[];
+    violations: string[];
+  };
+  const CASES: Array<{
+    name: string;
+    scenario: Partial<Scenario>;
+    options?: ServerOptions;
+    steps: Step[];
+    expected: Outcome;
+  }> = [
+    {
+      // issues:read passes the list READ, so the fail-policy preflight succeeds: it proves only reads. The engine
+      // then legitimately sends the create, which the barrier must not read as broken sequencing.
+      name: "a read-grade mask under fail: the preflight proves reads only, so the denied create is not a violation",
+      scenario: { token_permissions: { issues: "read" } },
+      steps: [
+        ["GET", labelsPath],
+        ["POST", labelsPath, { name: "x" }],
+      ],
+      expected: {
+        requests: [`GET ${labelsPath}`, `POST ${labelsPath}`],
+        statuses: [200, 403],
+        deniedBy: [undefined, "issues"],
+        violations: [],
+      },
+    },
+    {
+      name: "a denied write to an absent-posture section under fine_grained does not arm the barrier",
+      scenario: { token_permissions: { environments: "none" } },
+      steps: [["PUT", envPath, {}]],
+      expected: {
+        requests: [`PUT ${envPath}`],
+        statuses: [403],
+        deniedBy: ["environments"],
+        violations: [],
+      },
+    },
+    {
+      // Under warn there is no preflight (orchestrate gates it on fail), so a denied-posture section whose first
+      // apply op is a write legitimately sends it and takes the 403.
+      name: "a denied-posture section under warn: no preflight, so the first-op denied write is not a violation",
+      scenario: {
         inputs: { on_missing_permission: "warn" },
         token_permissions: { administration: "none" },
-      }),
-    );
-    const res = await call(h, "PATCH", `/repos/${OWNER}/${REPO}`, { body: { description: "x" } });
-    expect(res.status).toBe(403); // fine_grained denied write
-    const log = h.requests.find((r) => r.method === "PATCH");
-    expect(log?.deniedBy).toBe("administration");
-    expect(h.violations).toHaveLength(0);
-  });
-
-  test("a denied write AFTER a denied read in the same section IS a violation (fail policy)", async () => {
-    // Under fail, preflight reads first; a none grade denies it (fatal), so an apply write afterwards proves broken sequencing.
-    const h = await start(
-      scenario({
+      },
+      steps: [["PATCH", repoPath, describeRepo]],
+      expected: {
+        requests: [`PATCH ${repoPath}`],
+        statuses: [403],
+        deniedBy: ["administration"],
+        violations: [],
+      },
+    },
+    {
+      // Under fail, preflight reads first; a none grade denies it (fatal), so an apply write afterwards proves broken sequencing.
+      name: "a denied write after a fatal denied read of the same section under fail is a violation",
+      scenario: {
         inputs: { on_missing_permission: "fail" },
         token_permissions: { issues: "none" },
-      }),
-    );
-    await call(h, "GET", labelsPath); // labels.list denied, fatal
-    await call(h, "POST", labelsPath, { body: { name: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("a denied ADVISORY read (branches.branchProbe) does NOT arm the barrier", async () => {
-    // branches.ts treats the branch probe as advisory (only a definitive 404 matters) and PUTs
-    // regardless, so a denied probe must NOT arm: the PUT is the engine's legitimate write. Fuzz
-    // seed 610725843 false-flagged this. Under the fine_grained style the denied probe answers the
-    // 404 the probe declares as tolerated, which never arms on its own; the 403 style makes the
-    // advisory exemption the only thing holding the barrier.
-    const branch = "main-0";
-    const h = await start(
-      scenario({
+      },
+      steps: [
+        ["GET", labelsPath],
+        ["POST", labelsPath, { name: "x" }],
+      ],
+      expected: {
+        requests: [`GET ${labelsPath}`, `POST ${labelsPath}`],
+        statuses: [404, 403],
+        deniedBy: ["issues", "issues"],
+        violations: [aborted(`POST ${labelsPath}`, "labels", "denied", "fine_grained")],
+      },
+    },
+    {
+      // branches.ts treats the branch probe as advisory (only a definitive 404 matters) and PUTs regardless, so a denied
+      // probe must NOT arm: the PUT is the engine's legitimate write. Fuzz seed 610725843 false-flagged this. Under the
+      // fine_grained style the denied probe answers the 404 the probe declares as tolerated, which never arms on its
+      // own; the 403 style makes the advisory exemption the only thing holding the barrier.
+      name: "a denied advisory read (the branch probe) does not arm the barrier",
+      scenario: {
         denial_style: 403,
         inputs: { on_missing_permission: "warn" },
         token_permissions: { contents: "none", administration: "read" },
-      }),
-    );
-    await call(h, "GET", `/repos/${OWNER}/${REPO}/branches/${branch}/protection`);
-    const probe = await call(h, "GET", `/repos/${OWNER}/${REPO}/branches/${branch}`); // advisory, denied
-    const put = await call(h, "PUT", `/repos/${OWNER}/${REPO}/branches/${branch}/protection`, {
-      body: {},
-    });
-    // Controls: both denials were reached, so the barrier had a denied write to judge.
-    expect(probe.status).toBe(403);
-    expect(h.requests[1]?.deniedBy).toBe("contents");
-    expect(put.status).toBe(403);
-    expect(h.violations).toHaveLength(0);
-  });
-
-  test("the visibility probe (expected, first repository.get) does NOT arm the barrier", async () => {
-    // In a redact multi-repo run an EXPLICIT target's first repository.get is the visibility probe,
-    // issued before the target loop, so a denied probe is not a section read.
-    const target = "e2e-owner/svc-probe";
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "redact" },
-        repos: {
-          [target]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-    );
-    await call(h, "GET", `/repos/${target}`); // probe (expected), exempt
-    await call(h, "PATCH", `/repos/${target}`, { body: { description: "x" } });
-    expect(h.violations).toHaveLength(0);
-  });
-
-  test("a LATER denied repository.get (the section's own read) DOES arm the barrier", async () => {
-    // The exemption is probe-only: once the probe is served, the next denied repository.get IS the
-    // repository section's check-mode read.
-    const target = "e2e-owner/svc-probe";
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "redact" },
-        repos: {
-          [target]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-    );
-    await call(h, "GET", `/repos/${target}`); // probe (expected), exempt
-    await call(h, "GET", `/repos/${target}`); // section read, arms
-    await call(h, "PATCH", `/repos/${target}`, { body: { description: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("NO probe under private-repos: show - the first repository.get arms the barrier", async () => {
-    // show never probes, so a blanket first-repository.get exemption would hide this regression.
-    const target = "e2e-owner/svc-show";
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "show" },
-        repos: {
-          [target]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-    );
-    await call(h, "GET", `/repos/${target}`); // section read (no probe), arms
-    await call(h, "PATCH", `/repos/${target}`, { body: { description: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("NO probe for the admin repo (self carve-out) - the first repository.get arms", async () => {
-    // The self carve-out never probes GITHUB_REPOSITORY, even in a redact multi-run.
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "redact" },
-        repos: {
-          [`${OWNER}/${REPO}`]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-    );
-    await call(h, "GET", `/repos/${OWNER}/${REPO}`); // section read (self, no probe), arms
-    await call(h, "PATCH", `/repos/${OWNER}/${REPO}`, { body: { description: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("NO probe for a discovery-supplied slug - the first repository.get arms", async () => {
-    // A slug whose visibility came from /user/repos discovery is never probed, even in a redact run.
-    const target = "e2e-owner/disc-x";
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "redact" },
-        discovery: { pool: [{ slug: target, visibility: "private" }], inputs: {} },
-        repos: {
-          [target]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-    );
-    await call(h, "GET", `/repos/${target}`); // section read (discovered, no probe), arms
-    await call(h, "PATCH", `/repos/${target}`, { body: { description: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("a faulted probe retry is still the probe (exempt), not a section read", async () => {
-    // A faulted probe is not delivered, so the slug is not marked seen and the retry is still the
-    // probe; marking seen before the fault barrier would misread the retry as the section read.
-    const target = "e2e-owner/svc-fault";
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "redact" },
-        repos: {
-          [target]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-      { faults: [{ key: "repository.get", kind: "rate_limit_403", times: 1 }] },
-    );
-    await call(h, "GET", `/repos/${target}`); // faulted probe (throttle), not delivered
-    await call(h, "GET", `/repos/${target}`); // probe retry, still exempt
-    await call(h, "PATCH", `/repos/${target}`, { body: { description: "x" } });
-    expect(h.violations).toHaveLength(0);
-  });
-
-  test("an ALL-faulting probe exhausts its budget; the section read then arms", async () => {
-    // The probe gives up after its retry budget (3 wire attempts), and the exemption must expire
-    // with it: the 4th repository.get is the section's own denied read.
-    const target = "e2e-owner/svc-allfault";
-    const h = await start(
-      scenario({
-        inputs: { on_missing_permission: "fail", private_repos: "redact" },
-        repos: {
-          [target]: {
-            settings: { repository: { has_issues: true } },
-            permissions: { administration: "none" },
-          },
-        },
-      }),
-      { faults: [{ key: "repository.get", kind: "rate_limit_403", times: 3 }] },
-    );
-    await call(h, "GET", `/repos/${target}`); // probe attempt 1 (faulted)
-    await call(h, "GET", `/repos/${target}`); // probe attempt 2 (faulted)
-    await call(h, "GET", `/repos/${target}`); // probe attempt 3 (faulted) - budget spent
-    await call(h, "GET", `/repos/${target}`); // section read, delivered + denied, ARMS
-    await call(h, "PATCH", `/repos/${target}`, { body: { description: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("a first-op denied write under WARN + uniform 403 style is NOT a violation", async () => {
-    // Under warn there is no preflight in EITHER denial style. Fuzz seed 2151064002 flagged this.
-    const h = await start(
-      scenario({
+      },
+      steps: [
+        ["GET", `${repoPath}/branches/main-0/protection`],
+        ["GET", `${repoPath}/branches/main-0`],
+        ["PUT", `${repoPath}/branches/main-0/protection`, {}],
+      ],
+      expected: {
+        requests: [
+          `GET ${repoPath}/branches/main-0/protection`,
+          `GET ${repoPath}/branches/main-0`,
+          `PUT ${repoPath}/branches/main-0/protection`,
+        ],
+        statuses: [404, 403, 403],
+        deniedBy: [undefined, "contents", "administration"],
+        violations: [],
+      },
+    },
+    {
+      // In a redact multi-repo run an EXPLICIT target's first repository.get is the visibility probe, issued before
+      // the target loop, so a denied probe is not a section read.
+      name: "the visibility probe (an explicit redact target's first repository.get) does not arm the barrier",
+      scenario: unreadable("e2e-owner/svc-probe", "redact"),
+      steps: [
+        ["GET", "/repos/e2e-owner/svc-probe"],
+        ["PATCH", "/repos/e2e-owner/svc-probe", describeRepo],
+      ],
+      expected: {
+        requests: ["GET /repos/e2e-owner/svc-probe", "PATCH /repos/e2e-owner/svc-probe"],
+        statuses: [404, 403],
+        deniedBy: ["administration", "administration"],
+        violations: [],
+      },
+    },
+    {
+      // The exemption is probe-only: once the probe is served, the next denied repository.get IS the repository
+      // section's check-mode read.
+      name: "a later denied repository.get (the section's own read) arms the barrier",
+      scenario: unreadable("e2e-owner/svc-probe", "redact"),
+      steps: [
+        ["GET", "/repos/e2e-owner/svc-probe"],
+        ["GET", "/repos/e2e-owner/svc-probe"],
+        ["PATCH", "/repos/e2e-owner/svc-probe", describeRepo],
+      ],
+      expected: {
+        requests: [
+          "GET /repos/e2e-owner/svc-probe",
+          "GET /repos/e2e-owner/svc-probe",
+          "PATCH /repos/e2e-owner/svc-probe",
+        ],
+        statuses: [404, 404, 403],
+        deniedBy: ["administration", "administration", "administration"],
+        violations: [
+          aborted("PATCH /repos/e2e-owner/svc-probe", "repository", "denied", "fine_grained"),
+        ],
+      },
+    },
+    {
+      // show never probes, so a blanket first-repository.get exemption would hide this regression.
+      name: "no probe under private_repos: show, so the first repository.get arms the barrier",
+      scenario: unreadable("e2e-owner/svc-show", "show"),
+      steps: [
+        ["GET", "/repos/e2e-owner/svc-show"],
+        ["PATCH", "/repos/e2e-owner/svc-show", describeRepo],
+      ],
+      expected: {
+        requests: ["GET /repos/e2e-owner/svc-show", "PATCH /repos/e2e-owner/svc-show"],
+        statuses: [404, 403],
+        deniedBy: ["administration", "administration"],
+        violations: [
+          aborted("PATCH /repos/e2e-owner/svc-show", "repository", "denied", "fine_grained"),
+        ],
+      },
+    },
+    {
+      // The self carve-out never probes GITHUB_REPOSITORY, even in a redact multi-run.
+      name: "no probe for the admin repository (self carve-out), so its first repository.get arms the barrier",
+      scenario: unreadable(`${OWNER}/${REPO}`, "redact"),
+      steps: [
+        ["GET", repoPath],
+        ["PATCH", repoPath, describeRepo],
+      ],
+      expected: {
+        requests: [`GET ${repoPath}`, `PATCH ${repoPath}`],
+        statuses: [404, 403],
+        deniedBy: ["administration", "administration"],
+        violations: [aborted(`PATCH ${repoPath}`, "repository", "denied", "fine_grained")],
+      },
+    },
+    {
+      // A slug whose visibility came from /user/repos discovery is never probed, even in a redact run.
+      name: "no probe for a discovery-supplied slug, so its first repository.get arms the barrier",
+      scenario: {
+        ...unreadable("e2e-owner/disc-x", "redact"),
+        discovery: { pool: [{ slug: "e2e-owner/disc-x", visibility: "private" }], inputs: {} },
+      },
+      steps: [
+        ["GET", "/repos/e2e-owner/disc-x"],
+        ["PATCH", "/repos/e2e-owner/disc-x", describeRepo],
+      ],
+      expected: {
+        requests: ["GET /repos/e2e-owner/disc-x", "PATCH /repos/e2e-owner/disc-x"],
+        statuses: [404, 403],
+        deniedBy: ["administration", "administration"],
+        violations: [
+          aborted("PATCH /repos/e2e-owner/disc-x", "repository", "denied", "fine_grained"),
+        ],
+      },
+    },
+    {
+      // A faulted probe is not delivered, so the slug is not marked seen and the retry is still the probe; marking
+      // seen before the fault barrier would misread the retry as the section read.
+      name: "a faulted probe's retry is still the exempt probe, not a section read",
+      scenario: unreadable("e2e-owner/svc-fault", "redact"),
+      options: { faults: [{ key: "repository.get", kind: "rate_limit_403", times: 1 }] },
+      steps: [
+        ["GET", "/repos/e2e-owner/svc-fault"],
+        ["GET", "/repos/e2e-owner/svc-fault"],
+        ["PATCH", "/repos/e2e-owner/svc-fault", describeRepo],
+      ],
+      expected: {
+        requests: [
+          "GET /repos/e2e-owner/svc-fault",
+          "GET /repos/e2e-owner/svc-fault",
+          "PATCH /repos/e2e-owner/svc-fault",
+        ],
+        statuses: [403, 404, 403],
+        deniedBy: [undefined, "administration", "administration"],
+        violations: [],
+      },
+    },
+    {
+      // The probe gives up after its retry budget (3 wire attempts), and the exemption must expire with it: the 4th
+      // repository.get is the section's own denied read.
+      name: "an all-faulting probe spends its retry budget, and the repository.get after it arms the barrier",
+      scenario: unreadable("e2e-owner/svc-allfault", "redact"),
+      options: { faults: [{ key: "repository.get", kind: "rate_limit_403", times: 3 }] },
+      steps: [
+        ["GET", "/repos/e2e-owner/svc-allfault"],
+        ["GET", "/repos/e2e-owner/svc-allfault"],
+        ["GET", "/repos/e2e-owner/svc-allfault"],
+        ["GET", "/repos/e2e-owner/svc-allfault"],
+        ["PATCH", "/repos/e2e-owner/svc-allfault", describeRepo],
+      ],
+      expected: {
+        requests: [
+          "GET /repos/e2e-owner/svc-allfault",
+          "GET /repos/e2e-owner/svc-allfault",
+          "GET /repos/e2e-owner/svc-allfault",
+          "GET /repos/e2e-owner/svc-allfault",
+          "PATCH /repos/e2e-owner/svc-allfault",
+        ],
+        statuses: [403, 403, 403, 404, 403],
+        deniedBy: [undefined, undefined, undefined, "administration", "administration"],
+        violations: [
+          aborted("PATCH /repos/e2e-owner/svc-allfault", "repository", "denied", "fine_grained"),
+        ],
+      },
+    },
+    {
+      // Under warn there is no preflight in EITHER denial style. Fuzz seed 2151064002 flagged this.
+      name: "a first-op denied write under warn and the uniform 403 style is not a violation",
+      scenario: {
         denial_style: 403,
         inputs: { on_missing_permission: "warn" },
         token_permissions: { administration: "none" },
-      }),
-    );
-    const res = await call(h, "PATCH", `/repos/${OWNER}/${REPO}`, { body: { description: "x" } });
-    expect(res.status).toBe(403);
-    expect(h.violations).toHaveLength(0);
-  });
-
-  test("a denied write AFTER a denied read in the same section is a violation (warn policy too)", async () => {
-    // The engine aborts a section at a hard-denied read, so a later write for
-    // that section proves broken sequencing even under warn.
-    const h = await start(
-      scenario({
+      },
+      steps: [["PATCH", repoPath, describeRepo]],
+      expected: {
+        requests: [`PATCH ${repoPath}`],
+        statuses: [403],
+        deniedBy: ["administration"],
+        violations: [],
+      },
+    },
+    {
+      // The engine aborts a section at a hard-denied read, so a later write for that section proves broken
+      // sequencing even under warn.
+      name: "a denied write after a fatal denied read of the same section under warn is a violation",
+      scenario: {
         denial_style: 403,
         inputs: { on_missing_permission: "warn" },
         token_permissions: { issues: "none" },
-      }),
-    );
-    await call(h, "GET", labelsPath); // denied read, not tolerated (403)
-    await call(h, "POST", labelsPath, { body: { name: "x" } });
-    expect(h.violations.some((v) => v.includes("should have aborted"))).toBe(true);
-  });
-
-  test("a tolerated fine_grained 404 read does not arm the write barrier", async () => {
-    // environments' probe tolerates 404, so the engine reads the denial as
-    // "absent" and legitimately writes; the barrier must not fire.
-    const h = await start(
-      scenario({
+      },
+      steps: [
+        ["GET", labelsPath],
+        ["POST", labelsPath, { name: "x" }],
+      ],
+      expected: {
+        requests: [`GET ${labelsPath}`, `POST ${labelsPath}`],
+        statuses: [403, 403],
+        deniedBy: ["issues", "issues"],
+        violations: [aborted(`POST ${labelsPath}`, "labels", "denied", 403)],
+      },
+    },
+    {
+      // environments' probe tolerates 404, so the engine reads the denial as "absent" and legitimately writes.
+      name: "a tolerated fine_grained 404 read does not arm the barrier",
+      scenario: {
         inputs: { on_missing_permission: "warn" },
         token_permissions: { environments: "none" },
-      }),
-    );
-    await call(h, "GET", `/repos/${OWNER}/${REPO}/environments/prod`); // 404, tolerated
-    await call(h, "PUT", `/repos/${OWNER}/${REPO}/environments/prod`, { body: {} });
-    expect(h.violations).toHaveLength(0);
+      },
+      steps: [
+        ["GET", envPath],
+        ["PUT", envPath, {}],
+      ],
+      expected: {
+        requests: [`GET ${envPath}`, `PUT ${envPath}`],
+        statuses: [404, 403],
+        deniedBy: ["environments", "environments"],
+        violations: [],
+      },
+    },
+  ];
+
+  test.each(CASES)("$name", async ({ scenario: overrides, options, steps, expected }) => {
+    const h = await start(scenario(overrides), options);
+    const statuses: number[] = [];
+    for (const [method, path, body] of steps) {
+      statuses.push((await call(h, method, path, body === undefined ? {} : { body })).status);
+    }
+    expect({
+      requests: h.requests.map((r) => `${r.method} ${r.pathname}`),
+      statuses,
+      deniedBy: h.requests.map((r) => r.deniedBy),
+      violations: h.violations,
+    }).toEqual(expected);
   });
 
   test("a denied write does not mutate state (invariant holds under warn too)", async () => {
@@ -505,7 +676,7 @@ describe("denial barrier", () => {
       }),
     );
     await call(h, "POST", labelsPath, { body: { name: "x" } });
-    expect(singleState(h).labels).toHaveLength(0);
+    expect(singleState(h).labels).toEqual([]);
   });
 });
 
@@ -639,21 +810,6 @@ describe("GHES base prefix", () => {
   });
 });
 
-describe("workflows envelope", () => {
-  test("the list wraps in {total_count, workflows}", async () => {
-    const h = await start(
-      scenario({
-        live_state: {
-          workflows: [{ id: 1, name: "CI", path: ".github/workflows/ci.yml", state: "active" }],
-        },
-      }),
-    );
-    const body = await json(await call(h, "GET", `/repos/${OWNER}/${REPO}/actions/workflows`));
-    expect(body.total_count).toBe(1);
-    expect(body.workflows).toHaveLength(1);
-  });
-});
-
 describe("writes mutate state", () => {
   test("label create and update drop what the body cannot set: unknown keys and server-owned fields", async () => {
     // GitHub ignores a key its labels body does not document and never lets a body set id, node_id,
@@ -711,72 +867,6 @@ describe("writes mutate state", () => {
     const list = await jsonArray(await call(h, "GET", labelsPath));
     expect(list[0]?.name).toBe("new");
     expect(list[0]?.url).toBe(`https://api.github.com/repos/${OWNER}/${REPO}/labels/new`);
-  });
-});
-
-describe("actions selected-actions 409", () => {
-  test.each([
-    [
-      "409 when the policy is not 'selected'",
-      { actions_permissions: { allowed_actions: "all" } },
-      409,
-    ],
-    [
-      "200 when the policy is 'selected'",
-      {
-        actions_permissions: { allowed_actions: "selected" },
-        selected_actions: { github_owned_allowed: true },
-      },
-      200,
-    ],
-  ] as const)("GET selected-actions answers %s", async (_name, live_state, status) => {
-    const h = await start(scenario({ live_state }));
-    const res = await call(
-      h,
-      "GET",
-      `/repos/${OWNER}/${REPO}/actions/permissions/selected-actions`,
-    );
-    expect(res.status).toBe(status);
-  });
-});
-
-describe("code-scanning 200-vs-202 rule", () => {
-  const path = `/repos/${OWNER}/${REPO}/code-scanning/default-setup`;
-  const configured = { state: "configured", languages: ["python"] };
-  // A 202 carries the configuration run; the spec's 200 body is an empty object
-  // (additionalProperties: false), NOT the stored config.
-  test.each([
-    [
-      "a payload changing languages answers 202 with run_id",
-      configured,
-      { languages: ["javascript"] },
-      202,
-    ],
-    [
-      "a payload leaving languages alone answers 200 with an empty body",
-      configured,
-      { state: "configured" },
-      200,
-    ],
-    [
-      "languages added over a live seed that declares none answer 202",
-      { state: "configured" },
-      { languages: ["javascript"] },
-      202,
-    ],
-  ] as const)("%s", async (_name, seed, body, status) => {
-    const h = await start(scenario({ live_state: { code_scanning: seed } }));
-    const res = await call(h, "PATCH", path, { body });
-    expect(res.status).toBe(status);
-    const answered = await json(res);
-    expect(answered).toEqual(
-      status === 202
-        ? {
-            run_id: expect.any(Number),
-            run_url: `https://api.github.com${path}/runs/${String(answered.run_id)}`,
-          }
-        : {},
-    );
   });
 });
 
@@ -1557,22 +1647,6 @@ describe("handler statuses obey the realism rule", () => {
         `handler ${key} must answer a status its endpoint declares`,
       ).toBe(true);
     }
-  });
-});
-
-describe("pages create on empty state", () => {
-  test("POST /pages creates the site (201) when none exists", async () => {
-    const h = await start(scenario({ live_state: { pages: null } }));
-    const res = await call(h, "POST", `/repos/${OWNER}/${REPO}/pages`, {
-      body: { source: { branch: "main", path: "/" } },
-    });
-    expect(res.status).toBe(201);
-    const site = {
-      url: `https://api.github.com/repos/${OWNER}/${REPO}/pages`,
-      source: { branch: "main", path: "/" },
-    };
-    expect(await json(res)).toEqual(site);
-    expect(singleState(h).pages).toEqual(site);
   });
 });
 

@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, spyOn, test } from "bun:test";
-import { ok } from "neverthrow";
+import { err, ok } from "neverthrow";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { SectionSelection } from "../../src/engine/section-selection.js";
@@ -16,11 +16,10 @@ import {
   snapshotRepository,
 } from "../../src/engine/snapshot.js";
 import type { GitHubClient } from "../../src/github/api.js";
-import {
-  endpointPermission,
-  type SectionMeta,
-  sectionOperations,
-} from "../../src/sections/contract/module.js";
+import type { SectionKey } from "../../src/schema.js";
+import { sectionFailure } from "../../src/sections/contract/errors.js";
+import type { SectionMeta } from "../../src/sections/contract/module.js";
+import { endpointPermission, sectionOperations } from "../../src/sections/contract/operations.js";
 import { labelsSection } from "../../src/sections/labels/index.js";
 import { pagesSection } from "../../src/sections/pages/index.js";
 import { allGraphqlOps, SECTIONS } from "../../src/sections/registry.js";
@@ -29,7 +28,7 @@ import type { LiveState } from "../e2e/mock/state.js";
 import { captureIo } from "../io/capture.js";
 import { registryFake } from "../sections/fragment-fake.js";
 import { REPO, unwrap } from "../sections/section-run.js";
-import type { Row } from "../sections/snapshot-roundtrip.js";
+import { loadRow } from "../sections/snapshot-row-families.js";
 
 /** A failed snapshot fails the test here, on the discriminant; a cast would count as a second mint of the brand. */
 function renderable(result: SnapshotResult): RenderableSnapshot {
@@ -43,13 +42,14 @@ function renderable(result: SnapshotResult): RenderableSnapshot {
 
 /** A client that answers `status` (the fine-grained denial is 404) to GETs whose path matches `denied`. */
 function denying(api: GitHubClient, denied: RegExp, status: 403 | 404 = 404): GitHubClient {
+  const denial = { status, message: status === 404 ? "Not Found" : "Forbidden", body: "" };
   return {
     tryRequest: (method, path, payload, options) =>
       method === "GET" && denied.test(path)
-        ? Promise.resolve({
-            error: { status, message: status === 404 ? "Not Found" : "Forbidden", body: "" },
-          })
+        ? Promise.resolve({ error: denial })
         : api.tryRequest(method, path, payload, options),
+    tryList: (path, options) =>
+      denied.test(path) ? Promise.resolve({ error: denial }) : api.tryList(path, options),
     tryGraphql: (op, variables, slug) => api.tryGraphql(op, variables, slug),
   };
 }
@@ -62,6 +62,10 @@ function recording(api: GitHubClient, reads: Set<string>): GitHubClient {
         reads.add(`GET ${path}`);
       }
       return api.tryRequest(method, path, payload, options);
+    },
+    tryList: (path, options) => {
+      reads.add(`GET ${path}`);
+      return api.tryList(path, options);
     },
     tryGraphql: (op, variables, slug) => {
       if (op.kind === "read") {
@@ -84,6 +88,8 @@ function denyingRead(api: GitHubClient, read: string): GitHubClient {
       `${method} ${path}` === read
         ? Promise.resolve({ error: forbidden })
         : api.tryRequest(method, path, payload, options),
+    tryList: (path, options) =>
+      `GET ${path}` === read ? Promise.resolve({ error: forbidden }) : api.tryList(path, options),
     tryGraphql: (op, variables, slug) =>
       `GRAPHQL ${op.name}` === read
         ? Promise.resolve({ error: { ...forbidden, graphqlTypes: ["FORBIDDEN" as const] } })
@@ -143,8 +149,8 @@ const opts = (policy: "fail" | "warn" = "fail") => ({
 
 const NOTHING = "nothing exists on the repository, so the section is omitted";
 
-/** The sections without a snapshot handler, read off the registry so the test cannot go stale. */
-const UNSUPPORTED = SECTIONS.filter((section) => section.snapshot === undefined).map((s) => s.key);
+const OMITTED_WITH_NOTES =
+  "nothing was read back to declare, so the section is omitted; its notes above say why";
 
 describe("snapshotRepository", () => {
   test("an all-grades token reads every supported section back and lists the rest unsupported", async () => {
@@ -174,7 +180,6 @@ describe("snapshotRepository", () => {
     });
     // Every registered section has exactly one outcome; the one write-only section is unsupported with its reason.
     expect(result.outcomes.map((o) => o.key)).toEqual(SECTIONS.map((s) => s.key));
-    expect(UNSUPPORTED).toEqual(["check_suite_preferences"]);
     expect(
       result.outcomes.filter((o) => o.status === "unsupported").map((o) => [o.key, o.detail]),
     ).toEqual([
@@ -224,7 +229,7 @@ describe("snapshotRepository", () => {
       {
         key: "custom_properties",
         status: "snapshot",
-        detail: [expect.stringMatching(personal), NOTHING],
+        detail: [expect.stringMatching(personal), OMITTED_WITH_NOTES],
       },
     ]);
     expect(annotations).toEqual([
@@ -260,6 +265,91 @@ describe("snapshotRepository", () => {
     }
   });
 
+  test("an omitted section says nothing exists only when it has no note of its own; beside a denied read or a value left out it points at those notes", async () => {
+    const run = async (api: GitHubClient, policy: "fail" | "warn", ...keys: SectionKey[]) =>
+      renderable(
+        await snapshotRepository(
+          api,
+          { ...opts(policy), sections: SectionSelection.of({ only: keys })._unsafeUnwrap() },
+          captureIo().io,
+        ),
+      );
+    // A read-only Administration grant reads the base limit (none is set) and is denied the cap and the bypass list.
+    const readOnly = registryFake({}, { mask: { administration: "read" }, denialStyle: 403 });
+    const denied = await run(readOnly, "warn", "interaction_limits", "milestones");
+    const leftOut = (key: string) =>
+      expect.stringMatching(
+        new RegExp(
+          `^interaction_limits\\.${key}: left out of the snapshot - the token was denied GET `,
+        ),
+      );
+    expect(denied.outcomes.find((o) => o.key === "interaction_limits")).toEqual({
+      key: "interaction_limits",
+      status: "snapshot",
+      detail: [
+        leftOut("pull_request_creation_bypass"),
+        leftOut("pull_request_creation_cap"),
+        OMITTED_WITH_NOTES,
+      ],
+    });
+    // The control, in the same run: every milestones read succeeded and found nothing.
+    expect(denied.outcomes.find((o) => o.key === "milestones")).toEqual({
+      key: "milestones",
+      status: "snapshot",
+      detail: [NOTHING],
+    });
+    // "Above" is a position: the file header keeps the closing line under the section's notes.
+    const header = renderSnapshotYaml(denied, "https://example.test/settings.schema.json")
+      .split("\n")
+      .filter((line) => line.startsWith("# interaction_limits"));
+    expect(header).toHaveLength(3);
+    expect(header.at(-1)).toBe(`# interaction_limits: ${OMITTED_WITH_NOTES}`);
+
+    // A limit that does exist, set above the repository: left out, so "nothing exists" would be false.
+    const inherited = await run(
+      registryFake({
+        interaction_limits: {
+          limit: "existing_users",
+          origin: "organization",
+          expires_at: "2027-07-01T00:00:00Z",
+        },
+        interaction_limits_org_override: true,
+      }),
+      "fail",
+      "interaction_limits",
+    );
+    expect(inherited.outcomes).toEqual([
+      {
+        key: "interaction_limits",
+        status: "snapshot",
+        detail: [
+          'interaction_limits: left out of the snapshot - the live "existing_users" limit is set at the organization level, not on the repository',
+          OMITTED_WITH_NOTES,
+        ],
+      },
+    ]);
+  });
+
+  test("a denial's HTTP status rides on the section it failed or skipped, so a hidden target's public line can carry it", async () => {
+    const labels = SectionSelection.of({ only: ["labels"] })._unsafeUnwrap();
+    const outcomes = async (status: 403 | 404, policy: "fail" | "warn") => {
+      const api = denying(registryFake(LIVE), /^\/repos\/o\/r\/labels/, status);
+      const result = await snapshotRepository(
+        api,
+        { ...opts(policy), sections: labels },
+        captureIo().io,
+      );
+      return result.outcomes;
+    };
+    const denial = expect.stringMatching(/^the token was denied GET \/repos\/o\/r\/labels/);
+    expect(await outcomes(403, "fail")).toEqual([
+      { key: "labels", status: "failed", detail: [denial], httpStatus: 403 },
+    ]);
+    expect(await outcomes(404, "warn")).toEqual([
+      { key: "labels", status: "skipped", detail: [denial], httpStatus: 404 },
+    ]);
+  });
+
   test("the sections allowlist limits the run to the named sections", async () => {
     const api = registryFake(LIVE);
     const result = await snapshotRepository(
@@ -292,7 +382,7 @@ describe("snapshotRepository", () => {
   test.each(DENIABLE)(
     "%s: a 403 on any of its reads fails it under fail and is reported under warn",
     async (key) => {
-      const { row } = (await import(`../sections/snapshot-rows/${key}.ts`)) as { row: Row };
+      const { row } = await loadRow(key);
       const only = SectionSelection.of({ only: [key] })._unsafeUnwrap();
       const run = (api: GitHubClient, policy: "fail" | "warn") => {
         const { io, annotations } = captureIo();
@@ -357,6 +447,26 @@ describe("snapshotRepository", () => {
     }
   });
 
+  test("a failed read whose message already leads with the section's key is reported under that key once", async () => {
+    // A section names the entry it could not read (`labels[bug]: ...`); prefixing that names the section twice.
+    const message = "labels[bug]: GitHub reported no color, so it cannot be read back";
+    const stubbed = spyOn(labelsSection, "snapshot").mockResolvedValue(
+      err(sectionFailure("live-shape", message)),
+    );
+    try {
+      const { io, annotations } = captureIo();
+      const result = await snapshotRepository(registryFake(LIVE), opts(), io);
+      expect(result.outcomes.find((o) => o.key === "labels")).toEqual({
+        key: "labels",
+        status: "failed",
+        detail: [message],
+      });
+      expect(annotations).toContain(`error: ${message}`);
+    } finally {
+      stubbed.mockRestore();
+    }
+  });
+
   test("a section returning a value its own schema rejects fails the run with the validation error, never a document", async () => {
     const stubbed = spyOn(labelsSection, "snapshot").mockResolvedValue(
       ok({
@@ -394,6 +504,7 @@ describe("pages null body", () => {
         method === "GET" && path === "/repos/o/r/pages"
           ? Promise.resolve({ data: null })
           : fake.tryRequest(method, path, payload, options),
+      tryList: (path, options) => fake.tryList(path, options),
       tryGraphql: (op, variables, slug) => fake.tryGraphql(op, variables, slug),
     };
     const result = await snapshotRepository(
@@ -417,15 +528,118 @@ describe("pages null body", () => {
   });
 });
 
+describe("a live name the settings file cannot declare is left out of the snapshot", () => {
+  const LEFT_OUT =
+    'left out of the snapshot - a name of "." or ".." cannot be a URL path segment, so the settings file cannot declare it; rename or delete it on GitHub, since apply refuses the section whenever it would have to delete the item';
+
+  // The section schemas refuse "." and ".." as these names, so an emitted entry failed the snapshot's own validation and the whole run.
+  test.each<
+    [
+      key: "labels" | "environments" | "collaborators" | "branches",
+      live: LiveState,
+      kept: unknown,
+      note: string,
+    ]
+  >([
+    [
+      "labels",
+      {
+        labels: [
+          { name: "..", color: "ededed" },
+          { name: "bug", color: "d73a4a" },
+        ],
+      },
+      { _undeclared: "delete", entries: [{ name: "bug", color: "d73a4a", description: "" }] },
+      `labels[..]: ${LEFT_OUT}`,
+    ],
+    [
+      "environments",
+      { environments: { ".": { name: "." }, production: { name: "production" } } },
+      [{ name: "production", wait_timer: 0, prevent_self_review: false, reviewers: [] }],
+      `environments[.]: ${LEFT_OUT}`,
+    ],
+    [
+      "collaborators",
+      {
+        collaborators: [
+          { login: "..", role_name: "write" },
+          { login: "octocat", role_name: "write" },
+        ],
+      },
+      { _undeclared: "delete", entries: [{ username: "octocat", permission: "push" }] },
+      `collaborators[..]: ${LEFT_OUT}`,
+    ],
+    // A pending invitation is cancelled by its id, so its note says a delete policy still cancels it, not that apply refuses.
+    [
+      "collaborators",
+      {
+        collaborators: [{ login: "octocat", role_name: "write" }],
+        invitations: [{ id: 7, invitee: { login: ".." }, permissions: "write" }],
+      },
+      { _undeclared: "delete", entries: [{ username: "octocat", permission: "push" }] },
+      'collaborators[..]: left out of the snapshot - the settings file cannot declare a username of "." or ".."; the invitation is addressed by its id, so a delete policy still cancels it when this section is applied',
+    ],
+    [
+      "branches",
+      { branches: ["..", "main"], branch_protection: { "..": {}, main: {} } },
+      [{ name: "main", protection: {} }],
+      `branches[..]: ${LEFT_OUT}`,
+    ],
+  ])("%s", async (key, live, kept, note) => {
+    const { io } = captureIo();
+    const result = await snapshotRepository(
+      registryFake(live),
+      { ...opts(), sections: SectionSelection.of({ only: [key] })._unsafeUnwrap() },
+      io,
+    );
+
+    expect<unknown>([result.result, result.outcomes, result.settings?.[key]]).toEqual([
+      "snapshot",
+      [{ key, status: "snapshot", detail: [note] }],
+      kept,
+    ]);
+  });
+});
+
+describe("a repository whose only label cannot be declared", () => {
+  test("omits the labels section, as the other sections do in that state: an empty `entries` list under the delete policy would be a document whose apply refuses the section", async () => {
+    const { io } = captureIo();
+    const result = await snapshotRepository(
+      registryFake({ labels: [{ name: "..", color: "ededed" }] }),
+      { ...opts(), sections: SectionSelection.of({ only: ["labels"] })._unsafeUnwrap() },
+      io,
+    );
+
+    expect<unknown>([result.result, result.outcomes, result.settings]).toEqual([
+      "snapshot",
+      [
+        {
+          key: "labels",
+          status: "snapshot",
+          detail: [
+            'labels[..]: left out of the snapshot - a name of "." or ".." cannot be a URL path segment, so the settings file cannot declare it; rename or delete it on GitHub, since apply refuses the section whenever it would have to delete the item',
+            OMITTED_WITH_NOTES,
+          ],
+        },
+      ],
+      {},
+    ]);
+  });
+});
+
 describe("renderSnapshotYaml", () => {
   test("pins the schema, comments every outcome line (a multi-line message line by line), dates nothing, and writes the document", async () => {
-    // The labels note spans two physical lines (an API error body would) and a second note follows it: each line is
-    // commented on its own, every message of an outcome is kept in code-point order, and the file still parses.
+    // The labels note spans three physical lines (an API error body would), the last after a lone CR, which YAML reads
+    // as a line break, and a second note follows it: each line is commented on its own, every message of an outcome is kept in code-point order, and the file still parses.
     const original = labelsSection.snapshot;
     const stubbed = spyOn(labelsSection, "snapshot").mockImplementation(async (ctx) =>
       (await original.call(labelsSection, ctx)).map((snapshot) => ({
         ...snapshot,
-        notes: [...snapshot.notes, "retried once", "502 Bad Gateway\nupstream unavailable"],
+        notes: [
+          ...snapshot.notes,
+          "retried once",
+          "502 Bad Gateway\nupstream unavailable\rretry later",
+        ],
       })),
     );
     try {
@@ -449,6 +663,7 @@ describe("renderSnapshotYaml", () => {
           "# yaml-language-server: $schema=https://example.test/settings.schema.json",
           "# labels: 502 Bad Gateway",
           "# labels: upstream unavailable",
+          "# labels: retry later",
           "# labels: retried once",
           "# actions_secrets[DEPLOY_TOKEN]: value of DEPLOY_TOKEN is not readable; export it into the environment as SECRET_ACTIONS_DEPLOY_TOKEN before apply",
           "# check_suite_preferences: GitHub exposes no read endpoint for this section, so there is nothing to snapshot; apply re-asserts the declared value on every run",

@@ -8,17 +8,20 @@ import type { Io } from "../io.js";
 import type { Problem } from "../problem.js";
 import type { ArtifactUploader } from "../report/artifact-report.js";
 import { concludeRender, concludeRun, failRun } from "./deliver.js";
-import type { RunConfig } from "./inputs.js";
 import { runMulti } from "./multi.js";
 import { runRender } from "./render.js";
+import type { RunConfig } from "./run-config.js";
 import { runSingle } from "./single.js";
 import { concludeSnapshot, runSnapshot } from "./snapshot.js";
 
 /** What a face hands the executor; the config carries everything else. */
 export interface RunDeps {
+  /** The face's sink for every line, output, and summary block. */
   readonly io: Io;
+
   /** Opens the client a config's token authorizes; a merge never asks for one. */
   readonly createClient: (token: string, io: Io, apiVersion: string) => GitHubClient;
+
   /** The artifact channel's uploader; parseConfig refuses that channel for a face that declares no upload capability. */
   readonly uploader?: ArtifactUploader;
 }

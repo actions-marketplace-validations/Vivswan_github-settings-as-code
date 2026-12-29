@@ -10,31 +10,28 @@ import {
   type ListSectionKey,
   type ListSectionModule,
   updateRole,
-} from "../../../src/sections/shared/list-section.js";
+} from "../../../src/sections/shared/list/decl.js";
 import type { MockState } from "./state.js";
-import { asObject, type Handler, type Json, noContent, ok, slicePage } from "./support.js";
+import { asObject, type Handler, type Json, noContent, ok, paged } from "./support.js";
 
 export interface ListMockSpec {
   /** The MockState collection the section's live list is served from. */
   readonly collection: (state: MockState) => Json[];
+
   /** GET-shape fields the server fills on create when the body omits them (a label's color, its null description). */
   readonly defaults: Json;
-  /**
-   * The server-owned fields of one item (minted on create, re-applied after every update); a body can never set
-   * them. `siblings` is the repository's collection (the item itself included once stored), for a per-repository
-   * sequence like a milestone number.
-   */
+
+  /** Minted on create and re-applied after every update, so a body can never set them; `siblings` is the repository's collection (the item itself included once stored), for a per-repository sequence like a milestone number. */
   readonly owned: (id: number, slug: string, item: Json, siblings: readonly Json[]) => Json;
-  /**
-   * What the server holds unique per repository, so a create repeating it answers GitHub's 422:
-   * the folded identity field, or another key (deploy keys repeat titles but never material).
-   */
+
+  /** What the server holds unique per repository, so a create repeating it answers GitHub's 422: the folded identity field, or another key (deploy keys repeat titles but never material). */
   readonly unique: "identity" | ((item: Json) => string);
-  /**
-   * A create GitHub refuses against the items already stored (an autolink prefix that begins, or is begun by, a
-   * live one): the 422 message, or undefined when the server accepts it. Runs after the uniqueness rule.
-   */
+
+  /** A create GitHub refuses against the items already stored (an autolink prefix that begins, or is begun by, a live one): the 422 message, or undefined when the server accepts it; runs after the uniqueness rule. */
   readonly rejects?: (item: Json, siblings: readonly Json[]) => string | undefined;
+
+  /** A body key the server turns into reported fields instead of storing it (a label's archived into archived_at and archived_by); runs on create, update, and seed completion once the body is on the item, before `owned`. */
+  readonly effects?: (item: Json, body: Json) => void;
 }
 
 /** The roles a dictionary declares, which the derived fragment serves - no update handler without an update role. */
@@ -84,16 +81,15 @@ export function mockFragmentFor<
     if (name !== undefined) {
       item[identity.field] = name;
     }
+    spec.effects?.(item, asObject(body));
     Object.assign(item, spec.owned(id, state.slug, item, spec.collection(state)));
     return ok(item);
   };
   const roles: Readonly<Record<string, Handler>> = {
     list: ({ state, query }) =>
-      ok(
-        listing?.unpaginated === true
-          ? spec.collection(state)
-          : slicePage(spec.collection(state), query, endpoints.list.pageSize),
-      ),
+      listing?.unpaginated === true
+        ? ok(spec.collection(state))
+        : paged(spec.collection(state), query, endpoints.list.pageSize),
     create: ({ state, body }) => {
       const payload = asObject(body);
       if (spec.collection(state).some((item) => uniqueOf(item) === uniqueOf(payload))) {
@@ -108,6 +104,7 @@ export function mockFragmentFor<
       }
       const id = state.nextId++;
       const item: Json = { ...spec.defaults, ...payload };
+      spec.effects?.(item, payload);
       Object.assign(item, spec.owned(id, state.slug, item, spec.collection(state)));
       spec.collection(state).push(item);
       return { status: 201, body: item };

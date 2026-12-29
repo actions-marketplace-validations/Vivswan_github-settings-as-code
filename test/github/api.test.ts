@@ -1,24 +1,28 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { parse as parseYaml } from "yaml";
 import {
-  type ApiError,
   DEFAULT_API_VERSION,
   GitHubApi,
-  isPermissionError,
-  isRateLimitError,
+  type GitHubClient,
+  type GraphqlOp,
   MAX_RETRIES,
   MAX_RETRY_WAIT_S,
-  redactingOctokitLog,
-  SECRET_RESPONSE_WITHHELD,
-  TraceRedaction,
-  withheld,
+  redactedClient,
 } from "../../src/github/api.js";
+import {
+  type ApiError,
+  classifyApiError,
+  SECRET_RESPONSE_WITHHELD,
+  withheld,
+} from "../../src/github/api-error.js";
 import {
   IMMEDIATE_SCHEDULER,
   type Scheduler,
   TIMERS_SCHEDULER,
 } from "../../src/github/scheduler.js";
-import { api, restoreFetch, stubFetch, traceIo } from "./stub.js";
+import { redactingOctokitLog, TraceRedaction } from "../../src/github/trace-redaction.js";
+import { expectSealed } from "../io/leak-sweep.js";
+import { api, json, replaceFetch, restoreFetch, stubFetch, timeless, traceIo } from "./stub.js";
 
 afterEach(restoreFetch);
 
@@ -30,6 +34,12 @@ const rateLimited = () =>
     status: 429,
     headers: { "retry-after": "0", "x-ratelimit-remaining": "0" },
   });
+
+const READ_OP: GraphqlOp = {
+  name: "RepoId",
+  kind: "read",
+  query: 'query RepoId($owner: String!) { repository(owner: $owner, name: "r") { id } }',
+};
 
 describe("retry and throttling", () => {
   test("429 rate limits are retried until they succeed", async () => {
@@ -103,6 +113,56 @@ describe("retry and throttling", () => {
     // No JSON content-type on the stubbed body, so the raw text is the message, and a string body carries no documentation_url.
     expect("error" in result && result.error.message).toBe('{"message":"rate limited"}');
     expect("error" in result && result.error.documentationUrl).toBeUndefined();
+  });
+
+  // The throttle line is the trace's only record of what the client did about a limit: it once announced a retry the
+  // callback then refused, so a run that failed at once read as one that had waited.
+  const primaryLimit = (resetInSeconds: number) => () =>
+    new Response('{"message":"API rate limit exceeded for user ID 1."}', {
+      status: 403,
+      headers: {
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + resetInSeconds),
+      },
+    });
+  test.each<
+    [
+      name: string,
+      send: (client: GitHubApi) => Promise<unknown>,
+      response: () => Response,
+      requests: number,
+      lines: string[],
+    ]
+  >([
+    [
+      "a primary limit whose reset is beyond the cap gives up with one request sent",
+      (client) => client.tryRequest("GET", "/repos/o/r"),
+      primaryLimit(3000),
+      1,
+      [
+        `rate limit on GET /repos/o/r; giving up: the wait of Ns is over the ${MAX_RETRY_WAIT_S}s cap`,
+      ],
+    ],
+    [
+      "a GraphQL RATE_LIMITED is retried, then given up once the retries are spent",
+      (client) => client.tryGraphql(READ_OP, { owner: "o" }, "o/r"),
+      json({ data: null, errors: [{ type: "RATE_LIMITED", message: "slow down" }] }),
+      1 + MAX_RETRIES,
+      [
+        `rate limit on POST /graphql; retry 1/${MAX_RETRIES} after 0s`,
+        `rate limit on POST /graphql; retry 2/${MAX_RETRIES} after 0s`,
+        `rate limit on POST /graphql; giving up: the ${MAX_RETRIES} retries are spent`,
+      ],
+    ],
+  ])("the throttle trace says what follows: %s", async (_name, send, response, requests, lines) => {
+    const state = stubFetch([response]);
+    const trace = traceIo();
+    await send(api(trace.io));
+    expect(state.calls).toBe(requests);
+    // The wait is read off the clock (3000 or 3001 here), so its number is folded.
+    const limited = trace.lines.filter((line) => line.startsWith("rate limit on"));
+    expect(limited.map((line) => line.replace(/wait of \d+s/, "wait of Ns"))).toEqual(lines);
   });
 });
 
@@ -326,11 +386,9 @@ describe("response shaping", () => {
 describe("error classification", () => {
   test("rate-limit 403s are rate limits, not permission errors", () => {
     const limited = { status: 403, message: "API rate limit exceeded for user", body: "" };
-    expect(isRateLimitError(limited)).toBe(true);
-    expect(isPermissionError(limited)).toBe(false);
+    expect(classifyApiError(limited)).toBe("rate-limit");
     const denied = { status: 403, message: "Resource not accessible", body: "" };
-    expect(isRateLimitError(denied)).toBe(false);
-    expect(isPermissionError(denied)).toBe(true);
+    expect(classifyApiError(denied)).toBe("permission");
   });
 
   test("a 403 with retry-after classifies structurally even without the phrase", async () => {
@@ -348,8 +406,7 @@ describe("error classification", () => {
       throw new Error("expected an error result");
     }
     expect(result.error.rateLimited).toBe(true);
-    expect(isRateLimitError(result.error)).toBe(true);
-    expect(isPermissionError(result.error)).toBe(false);
+    expect(classifyApiError(result.error)).toBe("rate-limit");
     // The common (non-secret) path keeps its diagnostic body.
     expect(result.error.message).toBe("Forbidden");
   });
@@ -374,35 +431,44 @@ describe("error classification", () => {
         throw new Error("expected an error result");
       }
       expect(result.error.rateLimited).toBeUndefined();
-      expect(isRateLimitError(result.error)).toBe(limited);
-      expect(isPermissionError(result.error)).toBe(!limited);
+      expect(classifyApiError(result.error)).toBe(limited ? "rate-limit" : "permission");
     },
   );
 });
 
-describe("debug-trace hardening for redacted slugs", () => {
+describe("debug-trace hardening for masked values and marked requests", () => {
   // Every test reads the debug lines its OWN trace facet received, so a concurrent test's output cannot pollute the observation.
 
   test.each([
     [
       "a slug masked through the Io port is redacted from the trace with no second registration",
       "o/priv",
+      "/repos/o/priv",
       ["PATCH <redacted> ->"],
       ["o/priv", "CANARY", "payload:"],
     ],
     [
       "an unregistered slug traces normally, with its payload",
       undefined,
+      "/repos/o/priv",
       ["PATCH /repos/o/priv ->", "payload:", "CANARY"],
       ["<redacted>"],
     ],
-  ])("%s", async (_name, mask, present, absent) => {
+    // Validation refuses a "." or ".." segment, but a path a buggy caller built from such a slug must still redact.
+    [
+      "a masked slug with a dot segment still collapses the path built from it",
+      "o/..",
+      "/repos/o/../labels",
+      ["PATCH <redacted> ->"],
+      ["o/..", "CANARY", "payload:"],
+    ],
+  ])("%s", async (_name, mask, path, present, absent) => {
     const dbg = traceIo();
     if (mask !== undefined) {
       dbg.io.mask(mask);
     }
     stubFetch([() => new Response(null, { status: 204 })]);
-    await api(dbg.io).tryRequest("PATCH", "/repos/o/priv", { description: "CANARY" });
+    await api(dbg.io).tryRequest("PATCH", path, { description: "CANARY" });
     const trace = dbg.lines.join("");
     for (const fragment of present) {
       expect(trace).toContain(fragment);
@@ -424,16 +490,20 @@ describe("debug-trace hardening for redacted slugs", () => {
 
   test("a team-repo route redacts its PREFIX too (no team slug leak)", async () => {
     // The team slug rides in the prefix before /repos/, so truncating to /repos/<redacted> would leak it.
-    const dbg = traceIo();
-    dbg.io.mask("acme/private");
-    stubFetch([() => new Response(null, { status: 204 })]);
-    await api(dbg.io).tryRequest("PUT", "/orgs/acme/teams/secret-team/repos/acme/private", {
-      permission: "push",
-    });
-    const trace = dbg.lines.join("");
+    const traced = async (mask?: string) => {
+      const dbg = traceIo();
+      if (mask !== undefined) {
+        dbg.io.mask(mask);
+      }
+      stubFetch([() => new Response(null, { status: 204 })]);
+      await api(dbg.io).tryRequest("PUT", "/orgs/acme/teams/secret-team/repos/acme/private", {
+        permission: "push",
+      });
+      return dbg.lines.join("");
+    };
+    const trace = await traced("acme/private");
     expect(trace).toContain("PUT <redacted> ->");
-    expect(trace).not.toContain("secret-team");
-    expect(trace).not.toContain("acme/private");
+    expectSealed({ trace }, { trace: await traced() }, ["secret-team", "acme/private"]);
   });
 
   test("redactingOctokitLog routes every level to the debug channel, masked lines collapsed and unmasked lines intact, never to stderr", () => {
@@ -476,37 +546,93 @@ describe("debug-trace hardening for redacted slugs", () => {
     expect(dbg.lines).toEqual(["<redacted>", "<redacted>"]);
   });
 
-  test("redactTrace holds the slug for the request only; the same client traces it legibly afterwards", async () => {
-    // The visibility probe must not leak its target before the answer is known; once the flow decided it is public, the same slug is legible again.
-    stubFetch([() => new Response(null, { status: 204 })]);
-    const dbg = traceIo();
-    const client = api(dbg.io);
-    await client.tryRequest("GET", "/repos/owner/probed", undefined, { redactTrace: true });
-    // Octokit's own request lines ride the same channel, so the whole window must stay free of the slug.
-    const held = dbg.lines.join("\n");
-    expect(held).toContain("GET <redacted> -> 204");
-    expect(held).not.toContain("owner/probed");
-    dbg.lines.length = 0;
-    await client.tryRequest("GET", "/repos/owner/probed");
-    expect(dbg.lines.join("\n")).toContain("GET /repos/owner/probed -> 204");
-    // A hold needs a slug to hold: a slug-free path cannot be traced redacted.
-    await expect(
-      client.tryRequest("GET", "/user", undefined, { redactTrace: true }),
-    ).rejects.toThrow(/redactTrace needs a/);
-  });
+  // No slug is masked in this table: the mark alone decides, so a route that names no repository hides too. Each row
+  // is sent marked, then unmarked through the same client, which proves the seal lifts and shows what it hid.
+  test.each<
+    [
+      name: string,
+      send: (client: GitHubApi, mark: { redactTrace?: boolean }) => Promise<unknown>,
+      response: () => Response,
+      own: string,
+      hidden: string,
+    ]
+  >([
+    [
+      "the visibility probe",
+      (client, mark) => client.tryRequest("GET", "/repos/owner/probed", undefined, mark),
+      json({ private: true }),
+      "GET <redacted> -> 200 (Nms)",
+      "GET /repos/owner/probed -> 200",
+    ],
+    [
+      "the owner probe",
+      (client, mark) => client.tryRequest("GET", "/orgs/secret-org", undefined, mark),
+      json({ login: "secret-org" }),
+      "GET <redacted> -> 200 (Nms)",
+      "GET /orgs/secret-org -> 200",
+    ],
+    [
+      "the app lookup",
+      (client, mark) => client.tryRequest("GET", "/apps/internal-deploy-bot", undefined, mark),
+      json({ slug: "internal-deploy-bot" }),
+      "GET <redacted> -> 200 (Nms)",
+      "GET /apps/internal-deploy-bot -> 200",
+    ],
+    [
+      "a write and its payload",
+      (client, mark) =>
+        client.tryRequest("PATCH", "/orgs/secret-org", { description: "CANARY" }, mark),
+      json({}),
+      "PATCH <redacted> -> 200 (Nms)",
+      'payload: {"description":"CANARY"}',
+    ],
+    [
+      "a list walk",
+      (client, mark) => client.tryList("/orgs/secret-org/teams", mark),
+      json([]),
+      "GET <redacted> -> 200 (Nms)",
+      "GET /orgs/secret-org/teams?per_page=100&page=1 -> 200",
+    ],
+    [
+      "a GraphQL operation and its variables",
+      (client, mark) =>
+        client.tryGraphql(READ_OP, { owner: "secret-org" }, "secret-org/private-repo", mark),
+      json({ data: { repository: { id: "R_1" } } }),
+      "<redacted>",
+      'variables: {"owner":"secret-org"}',
+    ],
+  ])(
+    "a request marked as serving a redacted target leaves no route or payload in the trace: %s",
+    async (_name, send, response, own, hidden) => {
+      stubFetch([response]);
+      const dbg = traceIo();
+      const client = api(dbg.io);
+      await send(client, { redactTrace: true });
+      // The request-log plugin's two lines for the attempt, then the client's own.
+      expect(dbg.lines.map(timeless)).toEqual(["<redacted>", "<redacted>", own]);
+      dbg.lines.length = 0;
+      await send(client, {});
+      expect(dbg.lines.join("\n")).toContain(hidden);
+    },
+  );
 
   test("a rate-limited visibility probe leaks no raw slug in any trace", async () => {
-    // The throttle-callback trace fires on the 429 retry, before the probe result exists, so the probe's request-window hold is what redacts it.
+    // The throttle-callback trace fires on the 429 retry, before the probe result exists, so the seal the probe's mark sets is what redacts it.
     const { createVisibilityResolver } = await import("../../src/github/repo-visibility.js");
-    stubFetch([
+    const answers = [
       rateLimited,
       () => new Response('{"private":true}', { headers: { "content-type": "application/json" } }),
-    ]);
+    ];
+    stubFetch(answers);
     const dbg = traceIo();
     expect(await createVisibilityResolver(api(dbg.io))("secret-owner/secret-repo")).toBe("private");
     const trace = dbg.lines.join("");
-    expect(trace).not.toContain("secret-repo");
     expect(trace).toContain("rate limit on GET <redacted>");
+    // The control: the probe's own request, sent unmarked through the same retry.
+    stubFetch(answers);
+    const plain = traceIo();
+    await api(plain.io).tryRequest("GET", "/repos/secret-owner/secret-repo");
+    expectSealed({ trace }, { trace: plain.lines.join("") }, ["secret-repo"]);
   });
 });
 
@@ -598,10 +724,10 @@ describe("secret-field request redaction and fail-closed error responses", () =>
 
   function stubFetchCapturingBodies(response: () => Response): { bodies: string[] } {
     const state = { bodies: [] as string[] };
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    replaceFetch(async (_input, init) => {
       state.bodies.push(String(init?.body ?? ""));
       return response();
-    }) as unknown as typeof fetch;
+    });
     return state;
   }
 
@@ -681,68 +807,90 @@ describe("secret-field request redaction and fail-closed error responses", () =>
     },
   );
 
-  test.each([
+  /** A request whose response echoes the secret it carried, with what the error must keep and must lose. */
+  interface EchoedSecret {
+    readonly method: string;
+    readonly path: string;
+    readonly payload: Record<string, unknown>;
+    readonly response: () => Response;
+    readonly status: number;
+    readonly masked: string;
+    readonly fragments: readonly string[];
+    readonly limited: boolean;
+  }
+  test.each<[string, EchoedSecret]>([
     [
       "a JSON 422 echoing a config.secret",
-      "POST",
-      "/repos/hookco/hookrepo/hooks",
-      { name: "web", config: { url: "https://example.test/hook", secret: hostileSecret } },
-      () =>
-        new Response(
-          JSON.stringify({
-            message: `Validation Failed: secret ${hostileSecret} is too weak`,
-            errors: [{ resource: "Hook", field: "secret", value: hostileSecret }],
-            documentation_url: "https://docs.github.com/rest/repos/webhooks",
-          }),
-          { status: 422, headers: { "content-type": "application/json" } },
-        ),
-      422,
-      '"secret":"***"',
-      ["he said", "back", "slash", "too weak", "Hook"],
-      false,
+      {
+        method: "POST",
+        path: "/repos/hookco/hookrepo/hooks",
+        payload: {
+          name: "web",
+          config: { url: "https://example.test/hook", secret: hostileSecret },
+        },
+        response: () =>
+          new Response(
+            JSON.stringify({
+              message: `Validation Failed: secret ${hostileSecret} is too weak`,
+              errors: [{ resource: "Hook", field: "secret", value: hostileSecret }],
+              documentation_url: "https://docs.github.com/rest/repos/webhooks",
+            }),
+            { status: 422, headers: { "content-type": "application/json" } },
+          ),
+        status: 422,
+        masked: '"secret":"***"',
+        fragments: ["he said", "back", "slash", "too weak", "Hook"],
+        limited: false,
+      },
     ],
     [
       "a plain-text 400 echoing a TOP-LEVEL secret",
-      "PATCH",
-      "/repos/hookco/hookrepo/hooks/1/config",
-      { url: "https://example.test/hook", content_type: "json", secret: hostileSecret },
-      () => new Response(`nope: ${hostileSecret}`, { status: 400 }),
-      400,
-      '"secret":"***"',
-      ["he said", "back", "slash", "nope"],
-      false,
+      {
+        method: "PATCH",
+        path: "/repos/hookco/hookrepo/hooks/1/config",
+        payload: { url: "https://example.test/hook", content_type: "json", secret: hostileSecret },
+        response: () => new Response(`nope: ${hostileSecret}`, { status: 400 }),
+        status: 400,
+        masked: '"secret":"***"',
+        fragments: ["he said", "back", "slash", "nope"],
+        limited: false,
+      },
     ],
     [
       "a plain-text 400 echoing an encrypted_value",
-      "PUT",
-      "/repos/hookco/hookrepo/actions/secrets/K",
-      { encrypted_value: hostileSecret, key_id: "1" },
-      () => new Response(`rejected: ${hostileSecret}`, { status: 400 }),
-      400,
-      '"encrypted_value":"***"',
-      ["he said", "back", "slash", "rejected"],
-      false,
+      {
+        method: "PUT",
+        path: "/repos/hookco/hookrepo/actions/secrets/K",
+        payload: { encrypted_value: hostileSecret, key_id: "1" },
+        response: () => new Response(`rejected: ${hostileSecret}`, { status: 400 }),
+        status: 400,
+        masked: '"encrypted_value":"***"',
+        fragments: ["he said", "back", "slash", "rejected"],
+        limited: false,
+      },
     ],
     [
       // The structural signals are read whatever the body's shape: this plaintext body never says "rate limit", so only the retry-after
       // header proves the classification, and it must survive the wholesale replacement.
       "a plain-text 403 with retry-after echoing a TOP-LEVEL secret",
-      "PATCH",
-      "/repos/hookco/hookrepo/hooks/1/config",
-      { url: "https://example.test/hook", content_type: "json", secret: hostileSecret },
-      () =>
-        new Response(`Forbidden: ${hostileSecret}`, {
-          status: 403,
-          headers: { "retry-after": "60" },
-        }),
-      403,
-      '"secret":"***"',
-      ["he said", "back", "slash", "Forbidden"],
-      true,
+      {
+        method: "PATCH",
+        path: "/repos/hookco/hookrepo/hooks/1/config",
+        payload: { url: "https://example.test/hook", content_type: "json", secret: hostileSecret },
+        response: () =>
+          new Response(`Forbidden: ${hostileSecret}`, {
+            status: 403,
+            headers: { "retry-after": "60" },
+          }),
+        status: 403,
+        masked: '"secret":"***"',
+        fragments: ["he said", "back", "slash", "Forbidden"],
+        limited: true,
+      },
     ],
   ])(
     "%s is replaced wholesale; only the status and the rate-limit classification survive",
-    async (_shape, method, path, payload, response, status, masked, fragments, limited) => {
+    async (_shape, { method, path, payload, response, status, masked, fragments, limited }) => {
       const wire = JSON.stringify(payload);
       const sent = stubFetchCapturingBodies(response);
       const dbg = traceIo();
@@ -752,7 +900,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
         throw new Error("expected an error result");
       }
       expect(result.error.status).toBe(status);
-      expect(isRateLimitError(result.error)).toBe(limited);
+      expect(classifyApiError(result.error)).toBe(limited ? "rate-limit" : "other");
       expect(result.error.documentationUrl).toBeUndefined();
       expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
       expect(result.error.body).toBe(SECRET_RESPONSE_WITHHELD);
@@ -786,9 +934,9 @@ describe("secret-field request redaction and fail-closed error responses", () =>
       "GET /repos/hookco/hookrepo failed: socket hang up. Check network connectivity from the runner to https://api.test, then re-run",
     ],
   ])("a transport failure on %s", async (_name, method, path, payload, reason, failed) => {
-    globalThis.fetch = (async () => {
+    replaceFetch(async () => {
       throw new Error(reason);
-    }) as unknown as typeof fetch;
+    });
     const answer = await api().tryRequest(method, path, payload);
     expect(answer).toEqual({ failed });
   });
@@ -826,9 +974,9 @@ describe("secret-field request redaction and fail-closed error responses", () =>
     expect("error" in unmarked && unmarked.error.message).toBe(`rejected token ${hostileSecret}`);
     expect(plain.lines.join("\n")).toContain('"token":"he said');
 
-    globalThis.fetch = (async () => {
+    replaceFetch(async () => {
       throw new Error(`request failed, body was: {"token":"${hostileSecret}"}`);
-    }) as unknown as typeof fetch;
+    });
     expect(
       await api().tryRequest("POST", path, { token: hostileSecret }, { carriesSecret: true }),
     ).toEqual({
@@ -837,7 +985,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
   });
 
   test("a secret-carrying 403 rate limit still classifies as a rate limit", async () => {
-    // The wholesale replacement destroys the message isRateLimitError reads, so the content-free flag must carry the classification;
+    // The wholesale replacement destroys the message classifyApiError reads, so the content-free flag must carry the classification;
     // apiErrorFromHttp classifies on the original body before replacing it.
     stubFetch([
       () =>
@@ -864,7 +1012,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
     }
     expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
     expect(result.error.body).toBe(SECRET_RESPONSE_WITHHELD);
-    expect(isRateLimitError(result.error)).toBe(true);
+    expect(classifyApiError(result.error)).toBe("rate-limit");
     expect(JSON.stringify(result.error)).not.toContain("he said");
   });
 
@@ -893,7 +1041,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
       throw new Error("expected an error result");
     }
     expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
-    expect(isRateLimitError(result.error)).toBe(limited);
+    expect(classifyApiError(result.error)).toBe(limited ? "rate-limit" : "permission");
   });
 
   test("an echoed 'rate limit' string cannot spoof the classification", async () => {
@@ -913,7 +1061,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
     if (!("error" in result)) {
       throw new Error("expected an error result");
     }
-    expect(isRateLimitError(result.error)).toBe(false);
+    expect(classifyApiError(result.error)).toBe("permission");
     expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
   });
 
@@ -934,7 +1082,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
     if (!("error" in result)) {
       throw new Error("expected an error result");
     }
-    expect(isRateLimitError(result.error)).toBe(true);
+    expect(classifyApiError(result.error)).toBe("rate-limit");
     expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
   });
 
@@ -953,7 +1101,7 @@ describe("secret-field request redaction and fail-closed error responses", () =>
     if (!("error" in result)) {
       throw new Error("expected an error result");
     }
-    expect(isRateLimitError(result.error)).toBe(true);
+    expect(classifyApiError(result.error)).toBe("rate-limit");
     expect(result.error.message).toBe(SECRET_RESPONSE_WITHHELD);
   });
 
@@ -1203,21 +1351,66 @@ describe("DELETE request bodies reach the wire", () => {
   });
 });
 
-describe("TraceRedaction holds", () => {
-  test("overlapping holds on one slug are independent: releasing one, even twice, keeps the other's redaction", () => {
+describe("TraceRedaction.during", () => {
+  test("overlapping requests for redacted targets keep the trace sealed until the last one settles, a rejected one included", async () => {
+    // A seal the first settled request lifted would print the plugin lines of the one still in flight.
     const trace = new TraceRedaction(traceIo().io);
-    const releaseFirst = trace.hold("o/probed");
-    const releaseSecond = trace.hold("O/Probed");
-    releaseFirst();
-    releaseFirst(); // a repeated release must not consume the other hold
-    expect(trace.path("/repos/o/probed/labels")).toEqual({ path: "<redacted>", redacted: true });
-    expect(trace.message("retrying o/probed after 429")).toBe("<redacted>");
-    releaseSecond();
-    expect(trace.path("/repos/o/probed/labels")).toEqual({
-      path: "/repos/o/probed/labels",
-      redacted: false,
-    });
-    expect(trace.message("retrying o/probed after 429")).toBe("retrying o/probed after 429");
-    expect(trace.isRedacted("o/probed")).toBe(false);
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const firstRequest = trace.during(true, () => first.promise);
+    const secondRequest = trace.during(true, () => second.promise);
+    first.resolve();
+    await firstRequest;
+    expect(trace.path("/orgs/o")).toEqual({ path: "<redacted>", redacted: true });
+    expect(trace.message("GET /orgs/o - 200 with id A1 in 1ms")).toBe("<redacted>");
+    second.reject(new Error("socket hang up"));
+    await expect(secondRequest).rejects.toThrow("socket hang up");
+    expect(trace.path("/orgs/o")).toEqual({ path: "/orgs/o", redacted: false });
+    expect(trace.message("GET /orgs/o - 200 with id A1 in 1ms")).toBe(
+      "GET /orgs/o - 200 with id A1 in 1ms",
+    );
+  });
+});
+
+describe("redactedClient", () => {
+  test("every request through the view reaches the client marked, the caller's own options kept", async () => {
+    // A method of the view that forgot the mark would print its route; one that dropped the caller's options would
+    // lose carriesSecret, and with it the withholding of a secret's echo.
+    const seen: unknown[][] = [];
+    const client: GitHubClient = {
+      tryRequest: async (...args) => {
+        seen.push(args);
+        return { data: null };
+      },
+      tryList: async (...args) => {
+        seen.push(args);
+        return { data: [] };
+      },
+      tryGraphql: async (...args) => {
+        seen.push(args);
+        return { data: {} };
+      },
+    };
+    const view = redactedClient(client);
+    await view.tryRequest(
+      "PUT",
+      "/orgs/o/teams/t",
+      { permission: "push" },
+      { carriesSecret: true },
+    );
+    await view.tryList("/orgs/o/teams", { perPage: 30 });
+    await view.tryGraphql(READ_OP, { owner: "o" }, "o/r");
+    expect(seen).toEqual([
+      [
+        "PUT",
+        "/orgs/o/teams/t",
+        { permission: "push" },
+        { carriesSecret: true, redactTrace: true },
+      ],
+      ["/orgs/o/teams", { perPage: 30, redactTrace: true }],
+      [READ_OP, { owner: "o" }, "o/r", { redactTrace: true }],
+    ]);
+    // One view per client: the owner gate memoizes its probe per client, so a view per target would probe once per redacted target.
+    expect(redactedClient(client)).toBe(view);
   });
 });

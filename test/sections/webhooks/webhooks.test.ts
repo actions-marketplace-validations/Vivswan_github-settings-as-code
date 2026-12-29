@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { validateSectionShapes } from "../../../src/engine/validate.js";
-import { describeProblem } from "../../../src/problem.js";
-import type { SectionInput } from "../../../src/sections/contract/module.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import {
   driftOf,
   type ExecTools,
@@ -16,12 +14,8 @@ import { MockApi } from "../../mock-api.js";
 import { fragmentFake } from "../fragment-fake.js";
 import { provePlanIdempotent } from "../plan-idempotence.js";
 import { REPO, unwrap } from "../section-run.js";
-import { validatedInput } from "../validated-input.js";
+import { shapeError, validatedInput } from "../validated-input.js";
 import { webhooksMockHandlers } from "./mock.js";
-
-function shapeError(doc: Record<string, unknown>, sourceLabel: string): string | null {
-  return validateSectionShapes(doc, sourceLabel).match(() => null, describeProblem);
-}
 
 const LIST = "GET /repos/o/r/hooks?per_page=100&page=1";
 
@@ -124,14 +118,6 @@ describe("webhooks secretValues", () => {
         entries: [{ config: { url: "https://a.test", secret: "$B" } }],
       }),
     ).toEqual([{ label: 'the webhook "https://a.test" config.secret', value: "$B" }]);
-  });
-
-  test("malformed containers return [] and leave the error to validation", () => {
-    // The extractor faces any merged value, so the double cast feeds it a pre-validation value on purpose; validation is where the user gets the
-    // message.
-    for (const malformed of [null, "hooks", 42, { _undeclared: "keep" }, [null, "x"]]) {
-      expect(webhooksSection.secretValues?.(malformed as unknown as WebhookConfig[])).toEqual([]);
-    }
   });
 });
 

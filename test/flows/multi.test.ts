@@ -3,9 +3,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Decrypter, generateX25519Identity, identityToRecipient } from "age-encryption";
 import { DEFAULT_DISCOVERY_FILTERS } from "../../src/discovery/discover.js";
+import { compileExcludePattern } from "../../src/discovery/exclude-pattern.js";
 import { SectionSelection } from "../../src/engine/section-selection.js";
 import { runMulti } from "../../src/flows/multi.js";
-import type { TargetOutcome } from "../../src/flows/redact.js";
+import { REDACTED_NOTE, type TargetOutcome } from "../../src/flows/redact.js";
+import { DEFAULT_API_VERSION, GitHubApi } from "../../src/github/api.js";
 import { isPrivate } from "../../src/private.js";
 import { describeProblem, type Problem } from "../../src/problem.js";
 import {
@@ -14,9 +16,13 @@ import {
   type ArtifactUploader,
 } from "../../src/report/artifact-report.js";
 import { REPORT_HEADING } from "../../src/report/composer.js";
-import { ISSUE_TITLE, MARKER_LABEL } from "../../src/report/issue-report.js";
+import { ISSUE_TITLE, MARKER_LABEL, MARKER_LABEL_CONFIG } from "../../src/report/issue-report.js";
+import { ADMIN_OWNER, ADMIN_SLUG } from "../e2e/constants.js";
+import { startMockServer } from "../e2e/mock/server.js";
+import { scenario } from "../e2e/mock/server-test-support.js";
 import { captureIo } from "../io/capture.js";
-import { MockApi } from "../mock-api.js";
+import { expectSealed, publicSurfaces } from "../io/leak-sweep.js";
+import { MockApi, type Route } from "../mock-api.js";
 import { withTempDir } from "../temp-dir.js";
 
 /** True when the target closed sealed: the redaction decision, read from the brand. */
@@ -79,52 +85,62 @@ describe("runMulti", () => {
     });
   }
 
-  test("a remote target's own settings.yml is target-authored: its $NAME reference is refused", async () => {
-    const api = new MockApi({
-      "GET /repos/o/a": { data: {} },
-      "GET /repos/o/a/contents/.github/settings.yml": { data: HOOK_WITH_REF },
-    });
-    const { io, annotations } = captureIo();
-    const targets = await runTargets(api, cfg({ reposInput: "o/a", mode: "check" }), io);
-    expect(targets.map((t) => [t.display, t.result])).toEqual([["o/a", "failed"]]);
-    expect(api.calls.filter((c) => c.path.includes("/hooks"))).toEqual([]);
-    expect(annotations.some((a) => a.includes("target-fetched settings file"))).toBe(true);
-  });
-
-  test("the defaults document applied to a fileless target is operator-authored: its $NAME reference is admitted", async () => {
-    await withScratch({ "defaults.yml": HOOK_WITH_REF }, async (dir) => {
-      const api = new MockApi({
+  test.each<{
+    source: string;
+    layout: Record<string, string>;
+    routes: ConstructorParameters<typeof MockApi>[0];
+    config: (dir: string) => Partial<Parameters<typeof runMulti>[1]>;
+    outcome: Pick<TargetOutcome, "display" | "result" | "source">;
+    refused: boolean;
+  }>([
+    {
+      source:
+        "a remote target's own settings.yml is target-authored: its $NAME reference is refused",
+      layout: {},
+      routes: {
+        "GET /repos/o/a": { data: {} },
+        "GET /repos/o/a/contents/.github/settings.yml": { data: HOOK_WITH_REF },
+      },
+      config: () => ({ reposInput: "o/a" }),
+      outcome: { display: "o/a", result: "failed", source: "remote" },
+      refused: true,
+    },
+    {
+      source:
+        "the defaults document applied to a fileless target is operator-authored: its $NAME reference is admitted",
+      layout: { "defaults.yml": HOOK_WITH_REF },
+      routes: {
         "GET /repos/o/c": { data: { default_branch: "main" } },
         "GET /repos/o/c/git/ref/heads/main": { data: { ref: "refs/heads/main" } },
         "GET /repos/o/c/hooks?per_page=100&page=1": { data: [] },
-      });
-      const { io, annotations } = captureIo();
-      const targets = await runTargets(
-        api,
-        cfg({ reposInput: "o/c", defaultsFile: join(dir, "defaults.yml"), mode: "check" }),
-        io,
-      );
-      expect(targets.map((t) => [t.display, t.result])).toEqual([["o/c", "drift"]]);
-      expect(annotations.filter((a) => a.includes("target-fetched"))).toEqual([]);
-    });
-  });
-
-  test("a central per-repo file is operator-authored: its $NAME reference is admitted", async () => {
-    await withScratch({ "repos/api.yml": HOOK_WITH_REF }, async (dir) => {
-      const api = new MockApi({
+      },
+      config: (dir) => ({ reposInput: "o/c", defaultsFile: join(dir, "defaults.yml") }),
+      outcome: { display: "o/c", result: "drift", source: "remote" },
+      refused: false,
+    },
+    {
+      source: "a central per-repo file is operator-authored: its $NAME reference is admitted",
+      layout: { "repos/api.yml": HOOK_WITH_REF },
+      routes: {
         "GET /repos/o/api": { data: {} },
         "GET /repos/o/api/hooks?per_page=100&page=1": { data: [] },
-      });
+      },
+      config: (dir) => ({ reposDir: join(dir, "repos"), adminOwner: "o" }),
+      outcome: { display: "o/api", result: "drift", source: "central" },
+      refused: false,
+    },
+  ])("$source", ({ layout, routes, config, outcome, refused }) =>
+    withScratch(layout, async (dir) => {
+      const api = new MockApi(routes);
       const { io, annotations } = captureIo();
-      const targets = await runTargets(
-        api,
-        cfg({ reposDir: join(dir, "repos"), adminOwner: "o", mode: "check" }),
-        io,
-      );
-      expect(targets.map((t) => [t.display, t.result])).toEqual([["o/api", "drift"]]);
-      expect(annotations.filter((a) => a.includes("target-fetched"))).toEqual([]);
-    });
-  });
+      const targets = await runTargets(api, cfg({ ...config(dir), mode: "check" }), io);
+      expect(
+        targets.map((t) => ({ display: t.display, result: t.result, source: t.source })),
+      ).toEqual([outcome]);
+      expect(api.calls.some((c) => c.path.includes("/hooks"))).toBe(!refused);
+      expect(annotations.filter((a) => a.includes("target-fetched"))).toHaveLength(refused ? 1 : 0);
+    }),
+  );
 
   test("one failing repo never stops the others; worst-of is failed", async () => {
     const api = new MockApi({
@@ -226,31 +242,31 @@ describe("runMulti", () => {
   test("central per-repo files are applied as written; the defaults never reach them", async () => {
     // Both live repos drift on both keys, so each PATCH carrying exactly its own file's key proves the defaults never merged in.
     const api = new MockApi({
-      "GET /repos/viv/api": { data: { has_wiki: true, has_projects: true } },
+      "GET /repos/example-org/api": { data: { has_wiki: true, has_projects: true } },
       "GET /repos/octo/web": { data: { has_wiki: true, has_projects: true } },
-    }).allowMutations("PATCH /repos/viv/api", "PATCH /repos/octo/web");
+    }).allowMutations("PATCH /repos/example-org/api", "PATCH /repos/octo/web");
     const { io } = captureIo();
     const targets = await runTargets(
       api,
       cfg({
         reposDir: "test/fixtures/repos",
         defaultsFile: "test/fixtures/defaults.yml",
-        adminOwner: "viv",
+        adminOwner: "example-org",
         onMissingPermission: "warn",
       }),
       io,
     );
     expect(targets.map((t) => [t.display, t.result]).sort()).toEqual([
+      ["example-org/api", "applied"],
       ["octo/web", "applied"],
-      ["viv/api", "applied"],
     ]);
     const patches = api
       .mutations()
       .map((m) => [m.method, m.path, m.payload])
       .sort();
     expect(patches).toEqual([
+      ["PATCH", "/repos/example-org/api", { has_wiki: false }],
       ["PATCH", "/repos/octo/web", { has_projects: false }],
-      ["PATCH", "/repos/viv/api", { has_wiki: false }],
     ]);
   });
 
@@ -309,7 +325,11 @@ describe("runMulti", () => {
     const { io, annotations } = captureIo();
     const fatal = await runFatal(
       api,
-      cfg({ reposDir: "test/fixtures/repos", adminOwner: "viv", discoveryFiltersSet: ["forks"] }),
+      cfg({
+        reposDir: "test/fixtures/repos",
+        adminOwner: "example-org",
+        discoveryFiltersSet: ["forks"],
+      }),
       io,
     );
     expect(fatal).toEqual({
@@ -317,8 +337,9 @@ describe("runMulti", () => {
       filters: ["forks"],
       targets: "repos-dir",
     });
-    // Central-resolution warnings buffered before this fatal return must still be emitted; the fixture's README.md (non-yaml) and octo/deep/ (too
-    // deep) each produce one.
+    // Central-resolution warnings are annotated once the mask step settles and before its result is unwrapped, so
+    // this fatal from that step still emits them; the fixture's README.md (non-yaml) and octo/deep/ (too deep)
+    // each produce one.
     expect(annotations.some((a) => a.startsWith("warning: ignoring "))).toBe(true);
   });
 
@@ -390,7 +411,8 @@ describe("runMulti redaction (private-repos: redact)", () => {
 
   test("a private target is masked before the first emission, and never leaks its slug", async () => {
     const api = mixApi();
-    const { io, annotations, logs, masks, events } = captureIo();
+    const hidden = captureIo();
+    const { io, annotations, logs, masks, events } = hidden;
     const targets = await runTargets(
       api,
       cfg({ reposInput: "o/pub, o/priv", mode: "check", privateRepos: "redact" }),
@@ -402,15 +424,22 @@ describe("runMulti redaction (private-repos: redact)", () => {
     expect(firstMask).toBeGreaterThanOrEqual(0);
     expect(firstMask).toBeLessThan(firstEmit);
     const all = [...annotations, ...logs].join("\n");
-    expect(all).not.toContain("o/priv");
-    expect(all).not.toContain("SECRET-live-desc");
-    expect(all).not.toContain("SECRET-want-desc");
     expect(annotations.some((a) => a.includes("private repository #1"))).toBe(true);
     expect(all).toContain("o/pub");
     const priv = targets.find((t) => t.display === "private repository #1");
     expect(redacted(priv)).toBe(true);
     expect(priv?.result).toBe("drift");
-    expect(JSON.stringify(targets)).not.toContain("o/priv");
+    const shown = captureIo();
+    const shownTargets = await runTargets(
+      mixApi(),
+      cfg({ reposInput: "o/pub, o/priv", mode: "check", privateRepos: "show" }),
+      shown.io,
+    );
+    expectSealed(
+      { ...publicSurfaces(hidden), "returned targets": JSON.stringify(targets) },
+      { ...publicSurfaces(shown), "returned targets": JSON.stringify(shownTargets) },
+      ["o/priv", "SECRET-live-desc", "SECRET-want-desc"],
+    );
   });
 
   test("show is byte-identical to today: no mask, raw slug and live values surface", async () => {
@@ -488,23 +517,81 @@ describe("runMulti redaction (private-repos: redact)", () => {
       ["o/pub", false],
       ["private repository #1", true],
     ]);
-    expect(annotations.join("\n")).not.toContain("o/priv");
+    // Pinned whole: two clean targets print no line, hidden or shown, so a sweep for the slug would have no control.
+    expect(annotations).toEqual([]);
+  });
+
+  // Without it, a pattern's text names a private repository: one it skipped, or one a negated pattern kept.
+  test("a redacted run names every exclude pattern by its place, never by its text", async () => {
+    const api = () =>
+      new MockApi({
+        "GET /user/repos?affiliation=owner&per_page=100&page=1": {
+          data: [
+            { full_name: "o/vault", private: true },
+            { full_name: "o/old-tool", private: false },
+            { full_name: "o/tool", private: false },
+            { full_name: "o/secret-repo", private: true },
+          ],
+        },
+        "GET /repos/o/secret-repo": { data: { has_wiki: false, private: true } },
+        "GET /repos/o/secret-repo/contents/.github/settings.yml": {
+          data: "repository:\n  has_wiki: false\n",
+        },
+      });
+    const run = (privateRepos: "redact" | "show") =>
+      cfg({
+        reposInput: "*",
+        mode: "check",
+        privateRepos,
+        discoveryFilters: {
+          ...DEFAULT_DISCOVERY_FILTERS,
+          exclude: ["o/vault", "old-*", "!SECRET-REPO"].map((pattern) =>
+            compileExcludePattern(pattern)._unsafeUnwrap(),
+          ),
+        },
+        discoveryFiltersSet: ["exclude"],
+      });
+    const hidden = captureIo();
+    const targets = await runTargets(api(), run("redact"), hidden.io);
+    const by = (place: number) =>
+      `by exclude pattern #${place} (its text is hidden under private-repos: redact)`;
+    expect(hidden.annotations).toEqual([
+      `notice: repos: "*" discovery skipped 1 private or internal repository ${by(1)}`,
+      `notice: repos: "*" discovery skipped 1 repository ${by(2)}: o/old-tool`,
+      `notice: repos: "*" discovery skipped 1 repository ${by(3)}: o/tool`,
+    ]);
+    // The ordered log holds a hidden slug only where a runner needs it: the mask registration.
+    expect(
+      hidden.events.filter((e) => /vault|secret-repo/i.test(e) && !e.startsWith("mask: ")),
+    ).toEqual([]);
+    const shown = captureIo();
+    const shownTargets = await runTargets(api(), run("show"), shown.io);
+    expectSealed(
+      { ...publicSurfaces(hidden), "returned targets": JSON.stringify(targets) },
+      { ...publicSurfaces(shown), "returned targets": JSON.stringify(shownTargets) },
+      ["o/vault", "old-*", "!SECRET-REPO", "o/secret-repo"],
+    );
   });
 
   test("a probe error fails closed: an unknown-visibility target is redacted", async () => {
     // The repo probe 404s, so visibility is unknown and redacted; the contents read then 404s too, so the failure line must stay generic.
     const api = new MockApi({});
-    const { io, annotations } = captureIo();
+    const hidden = captureIo();
     const targets = await runTargets(
       api,
       cfg({ reposInput: "o/mystery", privateRepos: "redact" }),
-      io,
+      hidden.io,
     );
     expect(redacted(targets[0])).toBe(true);
     expect(targets[0]?.display).toBe("private repository #1");
-    const all = annotations.join("\n");
-    expect(all).not.toContain("o/mystery");
-    expect(all).toContain("private repository #1: failed");
+    expect(hidden.annotations.join("\n")).toContain("private repository #1: failed");
+    const shown = captureIo();
+    await runTargets(
+      new MockApi({}),
+      cfg({ reposInput: "o/mystery", privateRepos: "show" }),
+      shown.io,
+    );
+    expectSealed(publicSurfaces(hidden), publicSurfaces(shown), ["o/mystery"]);
   });
 
   test("placeholders number private targets 1-based in target order", async () => {
@@ -536,24 +623,44 @@ describe("runMulti redaction (private-repos: redact)", () => {
       // The repos-dir file holds the slug in its path, so the notice's central half must read generically under redaction too.
       mkdirSync(join(dir, "o"));
       writeFileSync(join(dir, "o", "priv.yml"), "repository:\n  has_wiki: false\n");
-      const api = new MockApi({
-        "GET /repos/o/priv": { data: { has_wiki: false, private: true } },
-      });
-      const { io, annotations } = captureIo();
-      const targets = await runTargets(
-        api,
-        cfg({ reposDir: dir, reposInput: "o/priv", mode: "check", privateRepos: "redact" }),
-        io,
-      );
+      const recorded = async (privateRepos: "redact" | "show") => {
+        const api = new MockApi({
+          "GET /repos/o/priv": { data: { has_wiki: false, private: true } },
+        });
+        const raw = captureIo();
+        const targets = await runTargets(
+          api,
+          cfg({ reposDir: dir, reposInput: "o/priv", mode: "check", privateRepos }),
+          raw.io,
+        );
+        return { raw, targets };
+      };
+      const { raw: hidden, targets } = await recorded("redact");
       expect(targets.map((t) => [t.display, t.source, redacted(t)])).toEqual([
         ["private repository #1", "central", true],
       ]);
-      expect(annotations).toContain(
+      expect(hidden.annotations).toContain(
         'notice: private repository #1: using the central file a repos-dir file; the entry for the same repository from the "repos" input is ignored',
       );
-      expect(annotations.join("\n")).not.toContain("o/priv");
+      const shown = await recorded("show");
+      expectSealed(publicSurfaces(hidden), publicSurfaces(shown.raw), ["o/priv"]);
     }));
 });
+
+/** Answers an issue write the way GitHub does: 422 to a body over its 65536-character limit, on every attempt. */
+class BodyLimitApi extends MockApi {
+  override async tryRequest(
+    ...args: Parameters<MockApi["tryRequest"]>
+  ): ReturnType<MockApi["tryRequest"]> {
+    const [method, path, payload] = args;
+    const body = (payload as { body?: unknown } | undefined)?.body;
+    if (method !== "GET" && path.includes("/issues") && String(body ?? "").length > 65536) {
+      this.calls.push({ method, path, payload });
+      return { error: { status: 422, message: "Validation Failed", body: "" } };
+    }
+    return super.tryRequest(...args);
+  }
+}
 
 describe("runMulti private-report: issue wiring", () => {
   const listPath = (slug: string) =>
@@ -569,7 +676,7 @@ describe("runMulti private-report: issue wiring", () => {
       { data?: unknown; error?: { status: number; message: string; body: string } }
     > = {},
   ) {
-    return new MockApi({
+    return new BodyLimitApi({
       "GET /repos/o/priv": { data: { description: "CANARY-live", private: true } },
       "GET /repos/o/priv/contents/.github/settings.yml": {
         data: 'repository:\n  description: "CANARY-want"\n',
@@ -621,13 +728,14 @@ describe("runMulti private-report: issue wiring", () => {
     expect(publicText).not.toContain("o/priv");
   });
 
-  test("marker label is injected when a labels section is declared, notice lands in the report only", async () => {
+  test("the marker label of a target that holds it is declared, and the notice lands in the report only", async () => {
     const api = reportApi({
       "GET /repos/o/priv/contents/.github/settings.yml": {
         data: 'labels:\n  - name: bug\n    color: "d73a4a"\n',
       },
-      "GET /repos/o/priv/labels?per_page=100&page=1": { data: [] },
-    }).allowMutations("POST /repos/o/priv/labels", "PATCH /repos/o/priv/labels/bug");
+      [`GET /repos/o/priv/labels/${MARKER_LABEL}`]: { data: MARKER_LABEL_CONFIG },
+      "GET /repos/o/priv/labels?per_page=100&page=1": { data: [MARKER_LABEL_CONFIG] },
+    }).allowMutations("POST /repos/o/priv/labels");
     const { io, annotations } = captureIo();
     await runMulti(
       api,
@@ -646,6 +754,48 @@ describe("runMulti private-report: issue wiring", () => {
     const body = String(((patch?.payload ?? {}) as { body?: unknown }).body ?? "");
     expect(body).toContain(`added the "${MARKER_LABEL}" marker label`);
     expect(annotations.some((a) => a.includes(MARKER_LABEL))).toBe(false);
+  });
+
+  test("a report over GitHub's issue-body limit is delivered cut to fit, every drift line still in its section", async () => {
+    // Uncut, the body earns GitHub's 422 on every attempt: the report is never delivered and re-running never helps.
+    const live = Array.from({ length: 300 }, (_, i) => ({
+      name: `area/component-${String(i).padStart(3, "0")}`,
+      color: "ededed",
+      description: null,
+    }));
+    const page = (n: number) => `GET /repos/o/priv/labels?per_page=100&page=${n}`;
+    const api = reportApi({
+      "GET /repos/o/priv/contents/.github/settings.yml": { data: "labels: []\n" },
+      [page(1)]: { data: live.slice(0, 100) },
+      [page(2)]: { data: live.slice(100, 200) },
+      [page(3)]: { data: live.slice(200) },
+      [page(4)]: { data: [] },
+    });
+    const { io, annotations, logs } = captureIo();
+    await runTargets(
+      api,
+      cfg({
+        reposInput: "o/priv",
+        mode: "check",
+        privateRepos: "redact",
+        privateReport: "issue",
+        selfSlug: "admin/repo",
+      }),
+      io,
+    );
+    expect(annotations.filter((a) => a.includes("could not deliver"))).toEqual([]);
+    expect(logs).toEqual(["report: updated issue #7 in private repository #1"]);
+    const patch = api.calls.find(
+      (c) => c.method === "PATCH" && c.path === "/repos/o/priv/issues/7",
+    );
+    const body = String(((patch?.payload ?? {}) as { body?: unknown }).body ?? "");
+    expect(body).toMatch(
+      /^\*\*Cut to fit 65536 characters\.\*\* Lines left out: \d+ of 600; each cut is marked where it was made\.$/m,
+    );
+    // The transcript repeats the Sections table, so the cut falls there and no label is lost from the report.
+    for (const label of live) {
+      expect(body).toContain(`labels\\[${label.name}]: undeclared`);
+    }
   });
 
   test("delivery failure warns safely and never changes the target result", async () => {
@@ -667,12 +817,10 @@ describe("runMulti private-report: issue wiring", () => {
       io,
     );
     expect(targets[0]?.result).toBe("drift");
-    const warning = annotations.find((a) => a.includes("could not deliver the private report"));
-    expect(warning).toBeDefined();
-    expect(warning).toContain("private repository #1");
-    expect(warning).toContain("HTTP 403");
-    expect(warning).not.toContain("o/priv");
-    expect(warning).not.toContain("Resource not accessible");
+    expect(annotations).toEqual([
+      `warning: private repository #1: could not deliver the private report (HTTP 403). To fix, grant "Issues" (read and write) under the PAT's Repository permissions for the target repository, or set private-report: none`,
+      "warning: private repository #1: drift - repository. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+    ]);
   });
 
   test("no report is delivered under channel none, policy show, or for a non-redacted target", async () => {
@@ -721,11 +869,10 @@ describe("runMulti private-report: issue wiring", () => {
     expect(targets[0]?.result).toBe("failed");
     expect(redacted(targets[0])).toBe(true);
     expect(api.calls.some((c) => c.path.includes("/issues"))).toBe(false);
-    const warning = annotations.find((a) => a.includes("could not deliver the private report"));
-    expect(warning).toBeDefined();
-    expect(warning).toContain("private repository #1");
-    expect(warning).toContain("not an owner/name repository slug");
-    expect(annotations.join("\n")).not.toContain("justonename");
+    expect(annotations).toEqual([
+      "warning: private repository #1: could not deliver the private report: the target name is not an owner/name repository slug, so there is no repository to hold the report issue",
+      "error: private repository #1: failed. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+    ]);
   });
 
   test("unknown visibility redacts publicly but does NOT deliver the report (fail closed)", async () => {
@@ -747,10 +894,11 @@ describe("runMulti private-report: issue wiring", () => {
     expect(redacted(targets[0])).toBe(true);
     expect(api.calls.some((c) => c.path.includes("/issues"))).toBe(false);
     expect(api.calls.some((c) => c.method === "POST" && c.path.endsWith("/labels"))).toBe(false);
-    const withheld = annotations.find((a) => a.includes("visibility could not be verified"));
-    expect(withheld).toBeDefined();
-    expect(withheld).toContain("private repository #1");
-    expect(annotations.join("\n")).not.toContain("o/maybe");
+    expect(annotations).toEqual([
+      "notice: private repository #1: visibility could not be verified (the repository-metadata probe failed or was inconclusive - typically the token cannot read the target repository), " +
+        "so the private report was withheld rather than risk delivering it to a public repository. Grant the token metadata read access and re-run; a transient API failure also leaves visibility unverified",
+      "warning: private repository #1: drift - repository. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+    ]);
   });
 
   test("an internal target IS deliverable (proven private/internal)", async () => {
@@ -774,11 +922,11 @@ describe("runMulti private-report: issue wiring", () => {
     const api = reportApi({
       "GET /repos/o/priv/contents/.github/settings.yml": { data: "repository: [oops\n" },
     });
-    const { io, annotations } = captureIo();
+    const hidden = captureIo();
     const targets = await runTargets(
       api,
       cfg({ reposInput: "o/priv", mode: "apply", privateRepos: "redact", privateReport: "issue" }),
-      io,
+      hidden.io,
     );
     expect(targets[0]?.result).toBe("failed");
     const patch = api.calls.find(
@@ -788,7 +936,9 @@ describe("runMulti private-report: issue wiring", () => {
     expect(patch).toBeDefined();
     expect(payload.state).toBe("open");
     expect(String(payload.body ?? "")).toContain("failed");
-    expect(annotations.join("\n")).not.toContain("oops");
+    expectSealed(publicSurfaces(hidden), { "private report": String(payload.body ?? "") }, [
+      "oops",
+    ]);
   });
 });
 
@@ -814,7 +964,7 @@ describe("runMulti private-report: issue-on-failure wiring", () => {
       [allListPath("o/priv")]: { data: [issue7] },
       "PATCH /repos/o/priv/issues/7": { data: { number: 7 } },
     });
-    const { io, annotations, logs } = captureIo();
+    const hidden = captureIo();
     const targets = await runTargets(
       api,
       cfg({
@@ -824,7 +974,7 @@ describe("runMulti private-report: issue-on-failure wiring", () => {
         privateReport: "issue-on-failure",
         selfSlug: "admin/repo",
       }),
-      io,
+      hidden.io,
     );
     expect(targets[0]?.result).toBe("drift");
     const patch = api.calls.find(
@@ -833,9 +983,10 @@ describe("runMulti private-report: issue-on-failure wiring", () => {
     const payload = (patch?.payload ?? {}) as { body?: unknown; state?: unknown };
     expect(String(payload.body ?? "")).toContain("CANARY-live");
     expect(payload.state).toBe("open");
-    const publicText = [...annotations, ...logs].join("\n");
-    expect(publicText).not.toContain("CANARY-live");
-    expect(publicText).not.toContain("o/priv");
+    expectSealed(publicSurfaces(hidden), { "private report": String(payload.body ?? "") }, [
+      "CANARY-live",
+      "o/priv",
+    ]);
   });
 
   test("a clean target performs zero issue/label writes and adds no note", async () => {
@@ -896,13 +1047,107 @@ describe("runMulti private-report: issue-on-failure wiring", () => {
     expect(String(payload.body ?? "")).toContain("o/priv");
   });
 
-  test("marker injection still fires; its notice lands in the closing report only", async () => {
+  // The settings file declares one label, "bug", and the repository holds it; only the marker label varies.
+  const markerRead = `GET /repos/o/priv/labels/${MARKER_LABEL}`;
+  const bug = { name: "bug", color: "d73a4a", description: null };
+  const unread: Route = { error: { status: 500, message: "Server Error", body: "" } };
+  /** What the marker read answers, beside the labels the repository really holds. */
+  const MARKER = {
+    absent: { read: { error: { status: 404, message: "Not Found", body: "" } }, live: [bug] },
+    held: { read: { data: MARKER_LABEL_CONFIG }, live: [bug, MARKER_LABEL_CONFIG] },
+    unreadHeld: { read: unread, live: [bug, MARKER_LABEL_CONFIG] },
+    unreadAbsent: { read: unread, live: [bug] },
+  } satisfies Record<string, { read: Route; live: unknown[] }>;
+  const QUIET = ["log: report: nothing to deliver for private repository #1"];
+  const MARKER_POST = `POST /repos/o/priv/labels (${MARKER_LABEL})`;
+  /** A target that plans nothing: an apply with nothing to change still says "applied", and its proof is the empty write list. */
+  const converged = (result: "clean" | "applied") => ({ result, writes: [], said: QUIET });
+  test.each<
+    [
+      string,
+      "check" | "apply",
+      keyof typeof MARKER,
+      { result: "clean" | "applied" | "drift"; writes: string[]; said: string[] },
+    ]
+  >([
+    ["404", "check", "absent", converged("clean")],
+    ["404", "apply", "absent", converged("applied")],
+    ["the label", "check", "held", converged("clean")],
+    ["the label", "apply", "held", converged("applied")],
+    ["500 over a label that exists", "check", "unreadHeld", converged("clean")],
+    ["500 over a label that exists", "apply", "unreadHeld", converged("applied")],
+    // The price of never deleting a label unread: a failed read declares the marker where the repository has none.
+    [
+      "500 over no label",
+      "check",
+      "unreadAbsent",
+      {
+        result: "drift",
+        writes: [MARKER_POST, "POST /repos/o/priv/issues"],
+        said: [
+          `log: report: created label "${MARKER_LABEL}" in private repository #1`,
+          "log: report: created issue #9 in private repository #1",
+          `annotate warning: private repository #1: drift - labels. ${REDACTED_NOTE}`,
+        ],
+      },
+    ],
+    [
+      "500 over no label",
+      "apply",
+      "unreadAbsent",
+      { result: "applied", writes: [MARKER_POST], said: QUIET },
+    ],
+  ])(
+    "the marker read answers %s, in %s: the declared labels plan and write only what that answer allows",
+    async (_name, mode, marker, planned) => {
+      // Declared on a 404, a check calls a repository no report ever touched drifted and an apply creates the label there.
+      // Left undeclared where the label exists, an earlier report's label is drift in check and a DELETE in apply.
+      const { read, live } = MARKER[marker];
+      const api = new MockApi({
+        "GET /repos/o/priv": { data: { private: true } },
+        "GET /repos/o/priv/contents/.github/settings.yml": {
+          data: 'labels:\n  - name: bug\n    color: "d73a4a"\n',
+        },
+        "GET /repos/o/priv/labels?per_page=100&page=1": { data: live },
+        [markerRead]: read,
+        [openListPath("o/priv")]: { data: [] },
+        [allListPath("o/priv")]: { data: [] },
+        "GET /repos/o/priv/issues?state=all&sort=created&direction=desc&per_page=100&page=1": {
+          data: [],
+        },
+        "POST /repos/o/priv/issues": { data: { number: 9 } },
+      }).allowMutations("POST /repos/o/priv/labels", "DELETE /repos/o/priv/labels/*");
+      const { io, events } = captureIo();
+      const targets = await runTargets(
+        api,
+        cfg({
+          reposInput: "o/priv",
+          mode,
+          privateRepos: "redact",
+          privateReport: "issue-on-failure",
+          selfSlug: "admin/repo",
+        }),
+        io,
+      );
+      expect(targets[0]?.result).toBe(planned.result);
+      expect(
+        api.mutations().map((c) => {
+          const name = (c.payload as { name?: string } | undefined)?.name;
+          return `${c.method} ${c.path}${name === undefined ? "" : ` (${name})`}`;
+        }),
+      ).toEqual(planned.writes);
+      expect(events).toEqual(["mask: o/priv", ...planned.said]);
+    },
+  );
+
+  test("the marker label of a target that holds it is declared; its notice lands in the closing report only", async () => {
     const api = new MockApi({
       "GET /repos/o/priv": { data: { private: true } },
       "GET /repos/o/priv/contents/.github/settings.yml": {
         data: 'labels:\n  - name: bug\n    color: "d73a4a"\n',
       },
-      "GET /repos/o/priv/labels?per_page=100&page=1": { data: [] },
+      [markerRead]: { data: MARKER_LABEL_CONFIG },
+      "GET /repos/o/priv/labels?per_page=100&page=1": { data: [MARKER_LABEL_CONFIG] },
       [openListPath("o/priv")]: { data: [issue7] },
       "PATCH /repos/o/priv/issues/7": { data: { number: 7 } },
     }).allowMutations("POST /repos/o/priv/labels");
@@ -918,17 +1163,82 @@ describe("runMulti private-report: issue-on-failure wiring", () => {
       }),
       io,
     );
-    const created = api
-      .mutations()
-      .filter((c) => c.method === "POST" && c.path === "/repos/o/priv/labels")
-      .map((c) => (c.payload as { name?: string }).name);
-    expect(created).toContain(MARKER_LABEL);
+    // The apply's one label write creates "bug"; the marker it declared is left as it is.
+    expect(
+      api
+        .mutations()
+        .filter((c) => c.path.startsWith("/repos/o/priv/labels"))
+        .map((c) => [c.method, (c.payload as { name?: string }).name]),
+    ).toEqual([["POST", "bug"]]);
     const patch = api.calls.find(
       (c) => c.method === "PATCH" && c.path === "/repos/o/priv/issues/7",
     );
     const body = String(((patch?.payload ?? {}) as { body?: unknown }).body ?? "");
     expect(body).toContain(`added the "${MARKER_LABEL}" marker label`);
     expect(annotations.some((a) => a.includes(MARKER_LABEL))).toBe(false);
+  });
+});
+
+describe("runMulti private-report: the marker read of a hidden target", () => {
+  test("its trace line is redacted under debug, like the target's other requests", async () => {
+    // The read is the first request that names the target after the visibility probe; made before the slug is masked, its trace line would print the private slug.
+    const slug = `${ADMIN_OWNER}/svc-hidden`;
+    const declared = [{ name: "declared", color: "00ff00" }];
+    const handle = await startMockServer(
+      scenario({
+        inputs: { mode: "check", private_report: "issue-on-failure" },
+        repos: {
+          [slug]: {
+            settings: { labels: declared },
+            live_state: { repo: { private: true, visibility: "private" }, labels: declared },
+            permissions: { issues: "write", contents: "read", administration: "read" },
+          },
+        },
+      }),
+    );
+    try {
+      const traced = async (redaction: Partial<Parameters<typeof runMulti>[1]>) => {
+        const trace: string[] = [];
+        const io = { ...captureIo().io, debug: (line: string) => trace.push(line) };
+        const api = new GitHubApi({
+          token: "t",
+          io,
+          baseUrl: handle.url,
+          apiVersion: DEFAULT_API_VERSION,
+        });
+        const targets = await runTargets(
+          api,
+          cfg({
+            reposInput: slug,
+            adminOwner: ADMIN_OWNER,
+            mode: "check",
+            selfSlug: ADMIN_SLUG,
+            ...redaction,
+          }),
+          io,
+        );
+        return { trace, targets };
+      };
+      const { trace, targets } = await traced({
+        privateRepos: "redact",
+        privateReport: "issue-on-failure",
+      });
+      expect(targets.map((t) => [t.display, t.result])).toEqual([
+        ["private repository #1", "clean"],
+      ]);
+      expect(handle.violations).toEqual([]);
+      // The marker read is the run's one 404, so the one traced 404 is its line.
+      expect(
+        handle.requests.filter((r) => r.status === 404).map((r) => `${r.method} ${r.pathname}`),
+      ).toEqual([`GET /repos/${slug}/labels/${MARKER_LABEL}`]);
+      expect(trace.filter((line) => line.includes("-> 404"))).toEqual([
+        expect.stringMatching(/^GET <redacted> -> 404 \(\d+ms\)$/),
+      ]);
+      const clear = await traced({ privateRepos: "show" });
+      expectSealed({ trace: trace.join("\n") }, { trace: clear.trace.join("\n") }, ["svc-hidden"]);
+    } finally {
+      await handle.stop();
+    }
   });
 });
 
@@ -1027,9 +1337,12 @@ describe("runMulti private-report: artifact wiring", () => {
     const document = await decrypt(uploads[0]?.file.data as Uint8Array);
     expect(document).toContain("CANARY-KNOWN");
     expect(document).not.toContain("CANARY-MAYBE");
-    const withheld = annotations.find((a) => a.includes("visibility could not be verified"));
-    expect(withheld).toBeDefined();
-    expect(annotations.join("\n")).not.toContain("o/maybe");
+    expect(annotations).toEqual([
+      "warning: private repository #1: drift - repository. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+      "notice: private repository #2: visibility could not be verified (the repository-metadata probe failed or was inconclusive - typically the token cannot read the target repository), " +
+        "so the private report was withheld rather than risk delivering it to a public repository. Grant the token metadata read access and re-run; a transient API failure also leaves visibility unverified",
+      "warning: private repository #2: drift - repository. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+    ]);
   });
 
   test("no deliverable target means no upload at all", async () => {
@@ -1085,10 +1398,9 @@ describe("runMulti private-report: artifact wiring", () => {
       uploader,
     );
     expect(targets[0]?.result).toBe("drift");
-    const warning = annotations.find((a) => a.includes("could not upload the private report"));
-    expect(warning).toBeDefined();
-    expect(warning).toContain("ACTIONS_RUNTIME_TOKEN");
-    expect(annotations.join("\n")).not.toContain("o/priv");
-    expect(annotations.join("\n")).not.toContain("CANARY");
+    expect(annotations).toEqual([
+      "warning: private repository #1: drift - repository. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+      "warning: could not upload the private report artifact: Unable to get the ACTIONS_RUNTIME_TOKEN env variable. Re-run, or set private-report: none if it persists",
+    ]);
   });
 });

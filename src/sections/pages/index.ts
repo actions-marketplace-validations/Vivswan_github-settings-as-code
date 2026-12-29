@@ -1,9 +1,16 @@
+/**
+ * `pages:` section: the repository's GitHub Pages site, one mapping; `pages: null` disables it. GitHub enables a
+ * site from build_type or source alone, so enabling is a create POST followed by an update PUT for the rest. A 404
+ * on the read means no site or a token without the Pages grant, so a plan with no write says both.
+ */
+
 import { z } from "zod";
 import { phantomKeys, phantomNote, subsetDiff } from "../../engine/diff.js";
 import type { EndpointDecl } from "../contract/endpoints.js";
-import { loosen, type SectionModule, type SectionSnapshot } from "../contract/module.js";
+import type { SectionModule, SectionSnapshot } from "../contract/module.js";
 import type { SectionPermission } from "../contract/permissions.js";
-import { hasDrift, type PlannedOp, plainData, type SectionPlan } from "../contract/plan.js";
+import type { Body, Pinned } from "../contract/pin.js";
+import { hasDrift, type PlannedOp, type SectionPlan } from "../contract/plan.js";
 import { projectOntoSchema } from "../shared/snapshot-helpers.js";
 import { PAGES_SITE_SHAPE, PagesConfig } from "./schema.js";
 
@@ -40,28 +47,142 @@ type PagesWirePayload = Omit<PagesSite, "source"> & { source?: PagesSourceWire }
 
 /**
  * GitHub documents every field but build_type and source as update-only, so enabling a site is
- * create-then-update. A Pick over the wire payload, so a renamed config field breaks this split at
- * compile time instead of silently rerouting through the wrong endpoint.
+ * create-then-update, and its create requires one of the two, so the type holds no empty body and
+ * createBody() is the only mint. Picks over the wire payload, so a renamed config field breaks this
+ * split at compile time instead of silently rerouting through the wrong endpoint.
  */
-type PagesCreateBody = Pick<PagesWirePayload, "build_type" | "source">;
+type PagesCreateBody =
+  | (Required<Pick<PagesWirePayload, "build_type">> & Pick<PagesWirePayload, "source">)
+  | (Required<Pick<PagesWirePayload, "source">> & Pick<PagesWirePayload, "build_type">);
 
-/**
- * The site body must be a mapping: PagesConfig accepts null (the declared "Pages off"), so a null 200
- * would otherwise read back as a declaration that DISABLES the site.
- */
+/** The create body a declaration fills; undefined when it declares neither field GitHub enables a site from. */
+function createBody(payload: PagesWirePayload): PagesCreateBody | undefined {
+  const { build_type: buildType, source } = payload;
+  if (buildType !== undefined) {
+    return source === undefined ? { build_type: buildType } : { build_type: buildType, source };
+  }
+  return source === undefined ? undefined : { source };
+}
+
+// A mapping only: PagesConfig accepts null as the declared "Pages off", so a null 200 would otherwise read back as a declaration that DISABLES the site.
 const LiveSite = z.looseObject({});
 
-/**
- * A note, not a parse error: nothing in the file tells an Enterprise Cloud organization from github.com,
- * where GitHub reports `public: true` and drops the field from the update. Only that signature (live
- * true, declared false) earns it: a live non-public site proves the host supports visibility, so the
- * PUT can make it public and the drift is ordinary.
- */
+type _LiveSitePin = Pinned<typeof LiveSite, Body<typeof ENDPOINTS.get>>;
+
+// A note, not a parse error, since nothing in the file tells an Enterprise Cloud organization from github.com; only live true beside declared false earns it, as a live non-public site proves the host supports visibility.
 const PUBLIC_VISIBILITY_NOTE =
   "pages.public: site visibility is settable only for organizations on GitHub Enterprise Cloud; " +
   "elsewhere GitHub reports public: true and ignores the field on the update, so this drift never " +
   "converges. Remove pages.public unless the repository belongs to an Enterprise Cloud organization";
 
+type PagesPlan = SectionPlan<PlannedOp<typeof ENDPOINTS>>;
+
+// A 404 is ambiguous: no Pages site, or a fine-grained token without the Pages permission. A plan that creates stays loud either way (the POST would fail); a plan with no write must say so itself.
+const CONCEALED_SITE =
+  "A fine-grained token missing the Pages permission gets the same answer; if this repo does have a Pages site, grant the token Pages read and write";
+
+/** `pages: null` disables a live site; with no site the note says what else the 404 may mean. */
+function disablePlan(missing: boolean): PagesPlan {
+  if (missing) {
+    return {
+      ops: [],
+      notes: [
+        `pages: declared null and GitHub reports no Pages site, so there is nothing to disable. ${CONCEALED_SITE}`,
+      ],
+      drift: [],
+    };
+  }
+
+  return {
+    ops: [
+      {
+        role: "remove",
+        drift: [
+          "pages: enabled live but the settings file declares pages: null; apply will disable GitHub Pages",
+        ],
+        change: "disabled GitHub Pages",
+      },
+    ],
+    notes: [],
+    drift: [],
+  };
+}
+
+/**
+ * A live site is updated in place where it diverges. The site mapping passes unknown keys through, so a
+ * key the GET never echoes would re-PUT on every apply without converging; the note names it beside the
+ * drift it causes. A site key the GET omits (https_enforced on a site created without it) is drift the
+ * PUT resolves, so only a key outside the site shape is noted.
+ */
+function updatePlan(payload: PagesWirePayload, live: Record<string, unknown>): PagesPlan {
+  const plan: PagesPlan = { ops: [], notes: [], drift: [] };
+  const phantom = phantomKeys(payload, live).filter(
+    (name) => !Object.hasOwn(PAGES_SITE_SHAPE, name),
+  );
+  if (phantom.length > 0) {
+    plan.notes.push(phantomNote("pages", phantom, "Pages site", "this PUT will re-run"));
+  }
+
+  const drift = subsetDiff(payload, live, "pages");
+  if (hasDrift(drift)) {
+    plan.ops.push({
+      role: "update",
+      payload,
+      drift,
+      change: "updated GitHub Pages configuration",
+    });
+    if (payload.public === false && live.public === true) {
+      plan.notes.push(PUBLIC_VISIBILITY_NOTE);
+    }
+  }
+
+  return plan;
+}
+
+/**
+ * Enabling a site is the create POST, which takes build_type and source alone, then the update PUT for
+ * whatever else is declared. With neither declared there is no create GitHub accepts, and the update
+ * answers 404 without a site, so the plan is drift no operation fixes.
+ */
+function enablePlan(payload: PagesWirePayload): PagesPlan {
+  const create = createBody(payload);
+  if (create === undefined) {
+    return {
+      ops: [],
+      notes: [`pages: GitHub reports no Pages site. ${CONCEALED_SITE}`],
+      drift: [
+        "pages: declared in the settings file but GitHub Pages is not enabled on the repo, and GitHub enables a site only from build_type or source, " +
+          "so apply changes nothing - declare build_type or source to enable the site, or remove the pages section",
+      ],
+    };
+  }
+
+  const plan: PagesPlan = { ops: [], notes: [], drift: [] };
+  plan.ops.push({
+    role: "create",
+    payload: create,
+    drift: [
+      "pages: declared in the settings file but GitHub Pages is not enabled on the repo; apply will enable it",
+    ],
+    change: "enabled GitHub Pages",
+  });
+
+  const rest = Object.keys(payload).filter((k) => !Object.hasOwn(create, k));
+  if (rest.length > 0) {
+    plan.ops.push({
+      role: "update",
+      payload,
+      drift: [
+        `pages: the create call takes only build_type and source, so apply will then set the remaining configuration (${rest.join(", ")})`,
+      ],
+      change: "applied remaining Pages configuration",
+    });
+  }
+
+  return plan;
+}
+
+/** The `pages:` section module; a declared null disables the site. */
 export const pagesSection = {
   key: "pages",
   undeclaredDefault: "untouched",
@@ -69,92 +190,23 @@ export const pagesSection = {
   endpoints: ENDPOINTS,
   // The handler dereferences source.path before the API sees it, so the shape must catch
   // source: null or a source without a branch.
-  shape: loosen(PagesConfig),
+  shape: PagesConfig,
   async plan(ctx, desired) {
-    const plan: SectionPlan<PlannedOp<typeof ENDPOINTS>> = { ops: [], notes: [], drift: [] };
     return ctx.read.get.probeAbsent(LiveSite).map((probe) => {
       if (desired === null) {
-        if ("missing" in probe) {
-          // A 404 is ambiguous: no Pages site, or a fine-grained token without the Pages permission.
-          // The non-null path stays loud either way (the POST would fail); this no-op path must say so.
-          plan.notes.push(
-            "pages: declared null and GitHub reports no Pages site, so there is nothing to disable. A fine-grained token missing the Pages permission gets the same answer; if this repo does have a Pages site, grant the token Pages read and write",
-          );
-          return plan;
-        }
-        plan.ops.push({
-          role: "remove",
-          drift: [
-            "pages: enabled live but the settings file declares pages: null; apply will disable GitHub Pages",
-          ],
-          change: "disabled GitHub Pages",
-        });
-        return plan;
+        return disablePlan("missing" in probe);
       }
-      if (Object.keys(desired).length === 0) {
-        plan.notes.push(
-          "pages: declared as an empty mapping, which configures nothing (the update endpoint rejects an empty body). Declare at least one field, use pages: null to disable the site, or remove the section",
-        );
-        return plan;
-      }
+
       // The source is split off so the no-source form never carries a source key at all: an own
-      // `source: undefined` would count as a remainder below.
+      // `source: undefined` would count as a remainder in enablePlan.
       const { source, ...restConfig } = desired;
       const payload: PagesWirePayload =
         source === undefined ? restConfig : { ...restConfig, source: wireSource(source) };
+      if ("missing" in probe) {
+        return enablePlan(payload);
+      }
 
-      if (!("missing" in probe)) {
-        // The site mapping passes unknown keys through, so a key the GET never echoes would re-PUT on
-        // every apply without converging; the note names it beside the drift it causes. A site key the
-        // GET omits (https_enforced on a site created without it) is drift the PUT resolves, so only a
-        // key outside the site shape is noted.
-        const phantom = phantomKeys(payload, probe.data).filter(
-          (name) => !Object.hasOwn(PAGES_SITE_SHAPE, name),
-        );
-        if (phantom.length > 0) {
-          plan.notes.push(phantomNote("pages", phantom, "Pages site", "this PUT will re-run"));
-        }
-        const drift = subsetDiff(payload, probe.data, "pages");
-        if (hasDrift(drift)) {
-          plan.ops.push({
-            role: "update",
-            payload: plainData(payload),
-            drift,
-            change: "updated GitHub Pages configuration",
-          });
-          if (payload.public === false && probe.data.public === true) {
-            plan.notes.push(PUBLIC_VISIBILITY_NOTE);
-          }
-        }
-        return plan;
-      }
-      const create: PagesCreateBody = {};
-      if (payload.build_type !== undefined) {
-        create.build_type = payload.build_type;
-      }
-      if (payload.source !== undefined) {
-        create.source = payload.source;
-      }
-      plan.ops.push({
-        role: "create",
-        payload: plainData(create),
-        drift: [
-          "pages: declared in the settings file but GitHub Pages is not enabled on the repo; apply will enable it",
-        ],
-        change: "enabled GitHub Pages",
-      });
-      const rest = Object.keys(payload).filter((k) => !Object.hasOwn(create, k));
-      if (rest.length > 0) {
-        plan.ops.push({
-          role: "update",
-          payload: plainData(payload),
-          drift: [
-            `pages: the create call takes only build_type and source, so apply will then set the remaining configuration (${rest.join(", ")})`,
-          ],
-          change: "applied remaining Pages configuration",
-        });
-      }
-      return plan;
+      return updatePlan(payload, probe.data);
     });
   },
   // No site is nothing to declare (not `pages: null`, which would DISABLE Pages on apply); the

@@ -1,6 +1,7 @@
 # This file is managed by Vivswan/repo-platform.
 # Local edits are replaced on the next sync.
-# The workflow_dispatch input `issue` is a consumer contract: repository-owned workflows run `gh workflow run auto-assign.yml -f issue=<n>`, so its name stays.
+# The workflow_dispatch input `issue` is a consumer contract, so its name stays.
+# Repository-owned workflows run `gh workflow run auto-assign.yml -f issue=<n>`.
 name: Auto Assign
 
 on:
@@ -15,7 +16,7 @@ on:
   pull_request:
     types: [opened]
   # Nightly sweep: every open unassigned issue and PR, whether created with a workflow token (no open event fired)
-  # or opened by Dependabot or from a fork (an open event fired, but with a token the job cannot write with).
+  # or opened from a fork (an open event fired, but with a token the job cannot write with).
   schedule:
     - cron: "13 6 * * *"
 

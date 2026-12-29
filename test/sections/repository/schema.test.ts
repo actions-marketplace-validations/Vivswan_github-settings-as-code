@@ -2,7 +2,7 @@
  * The repository section's parse refusals, each pinned as the problem line a user reads: a quoted boolean or a bare
  * number where the PATCH takes a toggle or a string, the vocabularies GitHub 422s (feature status, creation
  * policy, the commit-message pairs), the topic grammar and cap, the closed security_and_analysis shape, and the
- * GET-only fields that would drift forever. Parsed through the loosened document shape, so a rule that survives here
+ * GET-only fields that would drift forever. Parsed through the section's runtime shape, so a rule that survives here
  * reaches the run.
  */
 
@@ -19,7 +19,7 @@ function issues(repository: Record<string, unknown>): readonly string[] | null {
 const SQUASH_PAIRS =
   ". Legal pairs: PR_TITLE with PR_BODY or BLANK or COMMIT_MESSAGES; COMMIT_OR_PR_TITLE with COMMIT_MESSAGES";
 
-describe("a repository setting GitHub would 422 or never converge on is refused at parse, naming the key and the fix", () => {
+describe("each repository setting listed here, which GitHub would 422 or never converge on, is refused at parse, naming the key and the fix", () => {
   test.each<[what: string, repository: Record<string, unknown>, expected: string[]]>([
     [
       "a YAML-quoted toggle",
@@ -92,7 +92,8 @@ describe("a repository setting GitHub would 422 or never converge on is refused 
       "a squash message GitHub has no value for",
       { squash_merge_commit_title: "PR_TITLE", squash_merge_commit_message: "PR_DESCRIPTION" },
       [
-        `repository.squash_merge_commit_message: "PR_DESCRIPTION" is not a squash_merge_commit_message value; use "PR_BODY", "BLANK", "COMMIT_MESSAGES"${SQUASH_PAIRS}`,
+        'repository.squash_merge_commit_message: "PR_DESCRIPTION" is not a squash_merge_commit_message value; ' +
+          `use "PR_BODY", "COMMIT_MESSAGES", "BLANK"${SQUASH_PAIRS}`,
       ],
     ],
     [

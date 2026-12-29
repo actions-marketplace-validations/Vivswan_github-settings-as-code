@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { executePlan } from "../../../src/engine/execute.js";
-import { type GitHubClient, SECRET_RESPONSE_WITHHELD } from "../../../src/github/api.js";
+import type { GitHubClient } from "../../../src/github/api.js";
+import { SECRET_RESPONSE_WITHHELD } from "../../../src/github/api-error.js";
 import { actionsSecretsSection } from "../../../src/sections/actions_secrets/index.js";
-import type { SectionInput } from "../../../src/sections/contract/module.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import { driftOf, type ExecTools, planContext } from "../../../src/sections/contract/plan.js";
 import {
   MOCK_SECRETS_PUBLIC_KEY,
   mockSodiumReady,
   unsealSecretValue,
 } from "../../e2e/mock/secrets.js";
-import { MockApi } from "../../mock-api.js";
+import { MockApi, withListing } from "../../mock-api.js";
 import { provePlanIdempotent } from "../plan-idempotence.js";
 import { REPO, unwrap } from "../section-run.js";
 import { validatedInput } from "../validated-input.js";
@@ -75,7 +76,7 @@ function sealedPayload(call: { payload?: unknown } | undefined) {
 
 /** A stateful fake: the list reflects every PUT and DELETE, so a re-plan sees converged state. */
 function liveRepo(names: string[]): GitHubClient & { writes: string[] } {
-  return {
+  return withListing({
     writes: [],
     async tryRequest(method, path, payload) {
       if (method === "GET" && path.endsWith("/public-key")) {
@@ -99,7 +100,7 @@ function liveRepo(names: string[]): GitHubClient & { writes: string[] } {
     async tryGraphql() {
       throw new Error("the actions_secrets section issues no GraphQL");
     },
-  };
+  });
 }
 
 describe("actions_secrets planning", () => {

@@ -2,14 +2,12 @@
  * GitHub's ruleset rules the platform does not enforce for us before the wire, so a wrong value would otherwise
  * ride every other section's writes and come back as a 422: the enforcement spelling, the bypass actor id and
  * mode rules, the two "~" ref-name tokens, and the parameters of the rule types the vendored spec knows (in
- * GitHub's casing, within its bounds). Parsed through the loosened document shape, so a rule that survives here
+ * GitHub's casing, within its bounds). Parsed through the section's runtime shape, so a rule that survives here
  * reaches the run; a rule type the spec does not know must keep passing through untouched.
  */
 
 import { describe, expect, test } from "bun:test";
 import { validateSectionShapes } from "../../../src/engine/validate.js";
-import { KNOWN_RULE_TYPES } from "../../../src/sections/rulesets/schema.js";
-import { RULESET_RULE_TYPES } from "../../e2e/mock/support.js";
 import { PULL_REQUEST_PARAMETERS } from "./generators.js";
 
 type Verdict = { ok: true; parsed: unknown } | { issues: readonly string[] };
@@ -21,6 +19,7 @@ function verdict(...rulesets: Record<string, unknown>[]): Verdict {
   );
 }
 
+/** A pattern parameter with every field, shared by the three message and email pattern rules. */
 const pattern = { operator: "regex", pattern: "^v\\d+", negate: false, name: "shown" };
 
 /** Every rule type the spec knows with parameters it accepts, plus one it does not know; a passthrough key on each kind. */
@@ -84,6 +83,8 @@ const EVERY_RULE = [
       ],
     },
   },
+  { type: "code_quality", parameters: { severity: "all" } },
+  { type: "code_coverage", parameters: { max_coverage_drop: 2.5, minimum_coverage: 80 } },
   { type: "copilot_code_review", parameters: { review_on_push: true } },
   { type: "license_compliance_scanning" },
   { type: "file_path_restriction", parameters: { restricted_file_paths: ["secrets/**"] } },
@@ -93,16 +94,20 @@ const EVERY_RULE = [
   { type: "shipped_tomorrow", parameters: { anything: ["goes"] } },
 ];
 
-/** One bypass actor per form the spec allows, the OrganizationAdmin id GitHub ignores included. */
+/** One bypass actor per type the spec allows; a ruleset names an actor once, so each is spelled one way here. */
 const EVERY_ACTOR = [
   { actor_type: "Integration", actor_id: 1, bypass_mode: "always" },
   { actor_type: "OrganizationAdmin", actor_id: 1 },
-  { actor_type: "OrganizationAdmin" },
   { actor_type: "RepositoryRole", actor_id: 5, bypass_mode: "pull_request" },
   { actor_type: "Team", actor_id: 2, bypass_mode: "exempt" },
   { actor_type: "DeployKey", actor_id: null },
-  { actor_type: "DeployKey", bypass_mode: "exempt", future_field: true },
   { actor_type: "User", actor_id: 3 },
+];
+
+/** The other spelling of the two actors that take no id: the key left out, and a passthrough key beside it. */
+const ID_LESS_ACTORS = [
+  { actor_type: "OrganizationAdmin" },
+  { actor_type: "DeployKey", bypass_mode: "exempt", future_field: true },
 ];
 
 describe("a ruleset the API would reject never reaches it", () => {
@@ -121,24 +126,21 @@ describe("a ruleset the API would reject never reaches it", () => {
       rules: EVERY_RULE,
       bypass_actors: EVERY_ACTOR,
     };
+    const idLess = { ...ruleset, name: "id-less", bypass_actors: ID_LESS_ACTORS };
     // A rule type GitHub ships tomorrow and a field it adds to a known rule must both survive the parse untouched.
-    expect(verdict(ruleset)).toEqual({ ok: true, parsed: [ruleset] });
-  });
-
-  test("the schema knows exactly the rule types the vendored spec does, through the mock catalog the spec pins", () => {
-    expect([...KNOWN_RULE_TYPES].sort()).toEqual([...RULESET_RULE_TYPES].sort());
+    expect(verdict(ruleset, idLess)).toEqual({ ok: true, parsed: [ruleset, idLess] });
   });
 
   test.each<[what: string, ruleset: Record<string, unknown>, issues: (string | RegExp)[]]>([
     [
       "an enforcement level spelled the way branch protection spells it",
       { name: "main", enforcement: "enabled" },
-      [/^rulesets\[0\]\.enforcement: .*"active"\|"evaluate"\|"disabled"/],
+      [/^rulesets\[0\]\.enforcement: .*"disabled"\|"active"\|"evaluate"/],
     ],
     [
       "an enforcement level in the wrong case",
       { name: "main", enforcement: "Active" },
-      [/^rulesets\[0\]\.enforcement: .*"active"\|"evaluate"\|"disabled"/],
+      [/^rulesets\[0\]\.enforcement: .*"disabled"\|"active"\|"evaluate"/],
     ],
     [
       "a Team bypass actor without the actor_id GitHub requires, and a null one",
@@ -358,6 +360,22 @@ describe("a ruleset the API would reject never reaches it", () => {
       [
         /^rulesets\[0\]\.rules\[0\]: parameters\.max_file_size: .*<=100$/,
         /^rulesets\[0\]\.rules\[1\]: parameters\.max_file_path_length: .*>=1$/,
+      ],
+    ],
+    [
+      "a coverage drop over 100 percent, a code quality severity in the wrong case, and one left out",
+      {
+        name: "main",
+        rules: [
+          { type: "code_coverage", parameters: { max_coverage_drop: 100.5 } },
+          { type: "code_quality", parameters: { severity: "Errors" } },
+          { type: "code_quality", parameters: {} },
+        ],
+      },
+      [
+        /^rulesets\[0\]\.rules\[0\]: parameters\.max_coverage_drop: .*<=100$/,
+        'rulesets[0].rules[1]: parameters.severity: Invalid option: expected one of "errors"|"warnings"|"notes"|"all"',
+        'rulesets[0].rules[2]: parameters.severity: Invalid option: expected one of "errors"|"warnings"|"notes"|"all"',
       ],
     ],
     [

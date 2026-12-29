@@ -1,5 +1,6 @@
 /** Fault and chaos-corruption injection; a scenario addresses a section endpoint or an inline core route by the same key. */
 
+import { isPlainObject, put } from "../../../src/plain-data.js";
 import { ISSUE_REPORT_ENDPOINTS } from "../../../src/report/issue-report.js";
 import { allEndpoints, allGraphqlOps } from "../../../src/sections/registry.js";
 import type {
@@ -11,14 +12,11 @@ import type {
 } from "./contract.js";
 import type { Json, MockResponse } from "./support.js";
 
-/**
- * Stable keys so a scenario or the fuzzer faults an inline route like a section endpoint, at the same pipeline point
- * (after target resolution, before the permission gate). The issue-report values derive from ISSUE_REPORT_ENDPOINTS so
- * they cannot drift from the declared routes.
- */
+/** Stable keys so a scenario or the fuzzer faults an inline route like a section endpoint, at the same pipeline point; the issue-report values derive from ISSUE_REPORT_ENDPOINTS so they cannot drift from the declared routes. */
 const CORE_FAULT_KEYS = {
   "core.discoveryList": "GET /user/repos (multi-repo discovery listing)",
   "core.contentsGet": "GET /repos/{owner}/{repo}/contents/{path} (settings-file fetch)",
+  "core.reportLabelRead": `${ISSUE_REPORT_ENDPOINTS.readLabel.route} (report marker-label read)`,
   "core.reportLabelCreate": `${ISSUE_REPORT_ENDPOINTS.createLabel.route} (report marker-label ensure-create)`,
   "core.issuesList": `${ISSUE_REPORT_ENDPOINTS.list.route} (report issue lookup)`,
   "core.issueCreate": `${ISSUE_REPORT_ENDPOINTS.create.route} (report issue create)`,
@@ -119,7 +117,7 @@ export function applyFault(
   fired: number,
 ): PipelineResult {
   if (kind === "rate_limit_403") {
-    // "rate limit" in the body is what makes the client's classifier (isRateLimitError) read this 403 as throttling,
+    // "rate limit" in the body is what makes the client's classifier (classifyApiError) read this 403 as throttling,
     // not a permission denial: the one place a 403 body may say it.
     const response: MockResponse = {
       status: 403,
@@ -192,11 +190,11 @@ function applyCorruption(
     return { response: { status: response.status, body: 42 }, log, offSpecBody: true };
   }
   const body = response.body;
-  if (body && typeof body === "object" && !Array.isArray(body)) {
+  if (isPlainObject(body)) {
     const stripped: Json = {};
-    for (const [entryKey, value] of Object.entries(body as Json)) {
+    for (const [entryKey, value] of Object.entries(body)) {
       if (!Array.isArray(value)) {
-        stripped[entryKey] = value;
+        put(stripped, entryKey, value);
       }
     }
     return { response: { status: response.status, body: stripped }, log, offSpecBody: true };

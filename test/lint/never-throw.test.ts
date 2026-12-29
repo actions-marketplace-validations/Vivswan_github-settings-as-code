@@ -1,31 +1,23 @@
 /**
- * The plugin's verdict on every throw class, and its biome.json wiring, pinned by linting a fixture tree with the
+ * The plugin's verdict on every throw class, and its biome.local.jsonc wiring, pinned by linting a fixture tree with the
  * repository's own configuration; a pattern that silently stops matching would otherwise let a throw pass unseen.
  */
 
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { ROOT } from "../root.js";
 import { withTempDir } from "../temp-dir.js";
+import { lint } from "./fixture-lint.js";
 
-const BIOME = join(ROOT, "node_modules", ".bin", "biome");
-/** The repository's own configuration and the plugin it names, copied so the fixture tree is the root its
- * `overrides` globs are relative to; `vcs.useIgnoreFile` wants that root to be a git repository. The root sits
- * under a `src/` parent, so a glob matching the absolute path would reach every excluded file. */
-const CONFIGURATION = Object.fromEntries(
-  ["biome.json", "lint/never-throw.grit"].map((path) => [
-    path,
-    readFileSync(join(ROOT, path), "utf8"),
-  ]),
-);
+/** The plugin's one message, verbatim. */
 const MESSAGE =
-  "throw outside the never-throw rule: not a BUG: invariant (an Error whose message starts with BUG:) and not a bare rethrow of the catch binding; return a Result instead";
+  "throw or Promise.reject outside the never-throw rule: not a BUG: invariant (an Error whose message starts with BUG:) and not a bare rethrow of the catch binding; return a Result instead";
 
 /** A line ending in `// outside` is one the plugin must flag; every other throw here is inside the rule. */
 const OUTSIDE = /\/\/ outside$/;
 
+/** A src/ module of throws and rejections, every one inside the rule but the lines marked outside. */
 const THROWS = `
 export function bug(x: unknown): never {
   if (x === null) throw new Error("BUG: bug() was handed null");
@@ -306,46 +298,35 @@ export function rethrowInsideACallbackCatch(run: (cause?: unknown) => void): () 
 export function hidden(): never {
   throw new Error('prefix "BUG: hidden'); // outside
 }
+export function rejections(ok: boolean, error: unknown): Promise<void> {
+  if (ok) return Promise.reject(new Error("BUG: rejections() was handed ok"));
+  if (error === null) return Promise.reject(new Error("x")); // outside
+  if (error === 0) return Promise.reject(); // outside
+  if (error === 1) return Promise.reject<void>(); // outside
+  if (error === 2) return Promise.reject<void>(new Error("x")); // outside
+  if (error === 3) return Promise.reject<void>(new Error("BUG: rejections() was handed 3"));
+  return Promise.reject(error); // outside
+}
+export function rejectsTheCatchBinding(run: () => Promise<void>): Promise<void> {
+  try {
+    return run();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
 `.trimStart();
 
+/** A module whose one throw the rule flags, planted where the plugin must and must not reach. */
 const OUTSIDE_THE_RULE = 'export function outside(): never {\n  throw new Error("x");\n}\n';
+
+/** The one throw the rule admits by suppression: commander's argParser can only refuse a value by throwing. */
 const CONTRACT_FILE = "src/cli/inputs.ts";
 
-interface Diagnostic {
-  category: string;
-  message: string;
-  location: { path: string; start: { line: number } };
-}
-
-function lint(tmp: string, files: Record<string, string>): Record<string, string> {
-  const dir = join(tmp, "src", "checkout");
-  for (const [path, text] of Object.entries({ ...CONFIGURATION, ...files })) {
-    mkdirSync(dirname(join(dir, path)), { recursive: true });
-    writeFileSync(join(dir, path), text);
-  }
-  spawnSync("git", ["init", "--quiet"], { cwd: dir });
-  const run = spawnSync(BIOME, ["lint", "--reporter=json", "--no-errors-on-unmatched", "."], {
-    cwd: dir,
-    encoding: "utf8",
-  });
-  if (run.stdout === "") {
-    throw new Error(`biome wrote no report: ${run.stderr}`);
-  }
-  const { diagnostics } = JSON.parse(run.stdout) as { diagnostics: Diagnostic[] };
-  // One entry per line; when a line also carries a built-in rule's diagnostic (a throw inside finally trips
-  // noUnsafeFinally too), the plugin's wins, since the plugin is what this test pins.
-  const byLine: Record<string, string> = {};
-  for (const d of diagnostics) {
-    const key = `${d.location.path}:${d.location.start.line}`;
-    if (!(key in byLine) || d.category === "plugin") {
-      byLine[key] = `${d.category}: ${d.message}`;
-    }
-  }
-  return byLine;
-}
+/** The suppression comment the contract file carries over that throw. */
+const SUPPRESSION = /^\s*\/\/ biome-ignore lint\/plugin: .*\n/m;
 
 describe("the never-throw plugin", () => {
-  test("flags exactly the throws outside the rule, and nothing outside src/ or in the contract file", () =>
+  test("flags exactly the throws and rejections outside the rule, and nothing outside src/", () =>
     withTempDir("never-throw-", (dir) => {
       const expected = Object.fromEntries(
         THROWS.split("\n").flatMap((line, index) =>
@@ -356,25 +337,24 @@ describe("the never-throw plugin", () => {
         lint(dir, {
           "src/throws.ts": THROWS,
           [CONTRACT_FILE]: OUTSIDE_THE_RULE,
-          "src/cli/beside-the-contract.ts": OUTSIDE_THE_RULE,
           // The generated index is exempt from the formatter only, so the rule still reaches it.
-          "src/upstream-gaps/index.ts": OUTSIDE_THE_RULE,
+          "src/generated/upstream-gaps.ts": OUTSIDE_THE_RULE,
           "test/src/fixture.ts": OUTSIDE_THE_RULE,
           ".github/scripts/beside-the-tree.ts": OUTSIDE_THE_RULE,
         }),
       ).toEqual({
         ...expected,
-        "src/cli/beside-the-contract.ts:2": `plugin: ${MESSAGE}`,
-        "src/upstream-gaps/index.ts:2": `plugin: ${MESSAGE}`,
+        [`${CONTRACT_FILE}:2`]: `plugin: ${MESSAGE}`,
+        "src/generated/upstream-gaps.ts:2": `plugin: ${MESSAGE}`,
       });
     }));
 
-  test("the contract file still throws outside the rule, so its exemption is not stale", () =>
+  test("the contract file's one suppression covers a throw the rule would flag, so it is not stale", () =>
     withTempDir("never-throw-", (dir) => {
-      const flagged = lint(dir, {
-        "src/cli/under-the-rule.ts": readFileSync(join(ROOT, CONTRACT_FILE), "utf8"),
-      });
-      expect(Object.keys(flagged)).not.toEqual([]);
-      expect(new Set(Object.values(flagged))).toEqual(new Set([`plugin: ${MESSAGE}`]));
+      const contract = readFileSync(join(ROOT, CONTRACT_FILE), "utf8");
+      expect(contract.match(new RegExp(SUPPRESSION.source, "gm"))).toHaveLength(1);
+      expect(lint(dir, { [CONTRACT_FILE]: contract })).toEqual({});
+      const flagged = lint(dir, { [CONTRACT_FILE]: contract.replace(SUPPRESSION, "") });
+      expect(Object.values(flagged)).toEqual([`plugin: ${MESSAGE}`]);
     }));
 });

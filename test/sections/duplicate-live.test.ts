@@ -6,9 +6,10 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { ok } from "neverthrow";
+import { err, ok } from "neverthrow";
 import type { GitHubClient } from "../../src/github/api.js";
 import type { ListSection, SectionKey } from "../../src/schema.js";
+import { sectionFailure } from "../../src/sections/contract/errors.js";
 import type { SectionModule } from "../../src/sections/contract/module.js";
 import { planContext, snapshotContext } from "../../src/sections/contract/plan.js";
 import { labelsSection } from "../../src/sections/labels/index.js";
@@ -16,26 +17,24 @@ import { SECTIONS } from "../../src/sections/registry.js";
 import { completeRule, type LiveState, ruleWireNode } from "../e2e/mock/state.js";
 import { type FragmentFake, registryFake } from "./fragment-fake.js";
 import { failureOf, REPO, unwrap } from "./section-run.js";
-import { STAMPS } from "./snapshot-rows/families.js";
+import { STAMPS } from "./snapshot-row-families.js";
 import { validatedInput } from "./validated-input.js";
 
 /** One live list seeded with a pair under one identity. */
 interface Seed {
   /** The list the pair sits in (`labels`, `environments[prod].variables`). */
   readonly list: string;
+
+  /** The live state the fake is seeded with, the pair inside it. */
   readonly live: LiveState;
-  /**
-   * The declared value plan() runs against; absent when plan() has no list read over this identity
-   * (branches probes by name; the environment listing is snapshot's alone), so only snapshot() is proven.
-   */
+
+  /** The declared value plan() runs against; absent when plan() has no list read over this identity (branches probes by name; the environment listing is snapshot's alone), so only snapshot() is proven. */
   readonly declared?: unknown;
+
   /** The refusal, as liveByIdentity renders it: the noun, then each pair through liveIdentity. */
   readonly refusal: string;
-  /**
-   * A response the mock's state cannot hold (a record keyed by the identity itself, node ids minted
-   * from the identity): the pair is served in place of the mock's answer to every GET on this path
-   * (any page), or to the named GraphQL operations.
-   */
+
+  /** A response the mock's state cannot hold (a record keyed by the identity itself, node ids minted from the identity), served in place of the mock's answer to every GET on this path (any page) or to the named GraphQL operations. */
   readonly served?:
     | { readonly path: string; readonly body: unknown; readonly ops?: never }
     | {
@@ -47,11 +46,13 @@ interface Seed {
 
 /**
  * A section whose plan() and snapshot() read no live list, and why. The claim is checked, not
- * trusted: both handlers run against the fake with `declared`, and a paginated read (a GET carrying
- * `per_page`, a GraphQL connection) fails the section's exemption.
+ * trusted: both handlers run against the fake with `declared`, and a paginated read (a list walk through
+ * the port, a GraphQL connection) fails the section's exemption.
  */
 interface NoLiveList {
+  /** Why the section reads no live list. */
   readonly noLiveList: string;
+
   /** The declared value plan() runs against for the check. */
   readonly declared: unknown;
 }
@@ -505,6 +506,10 @@ function clientFor(fake: FragmentFake, seed: Seed): GitHubClient {
       served.path !== undefined && method === "GET" && path.startsWith(served.path)
         ? Promise.resolve({ data: served.body })
         : fake.tryRequest(method, path, payload, options),
+    tryList: (path, options) =>
+      served.path !== undefined && path.startsWith(served.path)
+        ? Promise.resolve({ data: [served.body] })
+        : fake.tryList(path, options),
     tryGraphql: (op, variables, slug, mark) =>
       served.ops?.includes(op.name)
         ? Promise.resolve({ data: served.data })
@@ -518,19 +523,18 @@ function isSeeded(entry: Seeds | NoLiveList): entry is Seeds {
 
 /**
  * The exemption's check: plan() and snapshot() run against the default state, and neither may issue
- * a paginated read (a GET carrying `per_page`, the page loop's signature, or a GraphQL call carrying
- * the connection loop's `cursor` variable). An unpaginated list read through `call` is the one
+ * a paginated read (a list walk through the port's tryList, or a GraphQL call carrying the connection
+ * loop's `cursor` variable). An unpaginated list read through `call` is the one
  * shape this cannot see; the seed table covers it.
  */
 async function proveNoLiveList(section: SectionModule, declared: unknown): Promise<void> {
   const fake = registryFake({});
   const reads: string[] = [];
   const api: GitHubClient = {
-    tryRequest: (method, path, payload, options) => {
-      if (method === "GET" && path.includes("per_page=")) {
-        reads.push(`GET ${path}`);
-      }
-      return fake.tryRequest(method, path, payload, options);
+    tryRequest: (method, path, payload, options) => fake.tryRequest(method, path, payload, options),
+    tryList: (path, options) => {
+      reads.push(`GET ${path}`);
+      return fake.tryList(path, options);
     },
     tryGraphql: (op, variables, slug, mark) => {
       if (Object.hasOwn(variables, "cursor")) {
@@ -578,19 +582,19 @@ describe("duplicate live identities", () => {
   );
 
   test("the negative control: a snapshot that skips the guard fails the proof, and so does a refusal with extra text", async () => {
-    const [seed] = SEEDS.labels;
+    // The snapshot path alone: with plan() out of the proof, no plan-side failure can satisfy either anchor.
+    const seed: Seed = { ...SEEDS.labels[0], declared: undefined };
     const unguarded = {
       ...labelsSection,
       snapshot: async () => ok({ value: undefined, notes: [] }),
     } as SectionModule;
-    await expect(proveRefused(unguarded, seed)).rejects.toThrow();
+    await expect(proveRefused(unguarded, seed)).rejects.toThrow(/expected a failure, got a value/);
+    // The refusal arrives as a value, so only the message comparison can fail the proof.
     const padded = {
       ...labelsSection,
-      snapshot: async () => {
-        throw new Error(`${seed.refusal} (and more)`);
-      },
+      snapshot: async () => err(sectionFailure("live-duplicate", `${seed.refusal} (and more)`)),
     } as SectionModule;
-    await expect(proveRefused(padded, seed)).rejects.toThrow();
+    await expect(proveRefused(padded, seed)).rejects.toThrow(/toEqual[\s\S]*\(and more\)/);
   });
 });
 

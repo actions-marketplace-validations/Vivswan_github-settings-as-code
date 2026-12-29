@@ -138,6 +138,7 @@ describe("a caller-supplied client that echoes a secret", () => {
         marks.push(options?.carriesSecret === true ? true : undefined);
         return create();
       },
+      tryList: (path, options) => reads.tryList(path, options),
       tryGraphql: (op, variables, slug, options) => reads.tryGraphql(op, variables, slug, options),
     };
     return { client, marks };
@@ -161,7 +162,7 @@ describe("a caller-supplied client that echoes a secret", () => {
           body: "",
         },
       }),
-      detail: `webhooks: creating webhook "https://x.test/h" failed - POST /repos/o/r/hooks: 403 ${SECRET_RESPONSE_WITHHELD}. The API rate limit was hit; re-run the workflow after the limit resets, or use a token with a higher rate limit`,
+      detail: `webhooks: creating webhook "https://x.test/h" failed - POST /repos/o/r/hooks: 403 ${SECRET_RESPONSE_WITHHELD}. The API rate limit was hit; re-run after the limit resets, or use a token with a higher rate limit`,
     },
     {
       answer: "returns a 422 whose message quotes the value",
@@ -272,6 +273,7 @@ describe("snapshotRepository and snapshotRepositories", () => {
           key: "labels",
           status: "failed",
           detail: [expect.stringMatching(/^the token was denied GET \/repos\/o\/r\/labels/)],
+          httpStatus: 404,
         },
       ],
       takenAt: expect.stringMatching(ISO_INSTANT),

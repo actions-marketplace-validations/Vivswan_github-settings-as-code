@@ -1,15 +1,15 @@
 /**
- * The webhooks fuzz generator fragment, aggregated by test/e2e/generators.ts.
+ * The webhooks fuzz generator fragment, aggregated by test/e2e/generators/settings.ts.
  */
 
-import { REPOSITORY_WEBHOOK_EVENTS } from "../../../src/sections/webhooks/events.js";
+import { REPOSITORY_WEBHOOK_EVENTS } from "../../../src/generated/spec-webhooks.js";
 import {
   E2E_SECRET_ENV,
   type EntriesForm,
   type Json,
   maybeWrapUndeclared,
-} from "../../e2e/gen-support.js";
-import type { Rng } from "../../e2e/prng.js";
+} from "../../e2e/generators/gen-support.js";
+import type { Rng } from "../../e2e/generators/prng.js";
 
 const E2E_SECRET_REFS = Object.keys(E2E_SECRET_ENV).map((name) => `$${name}`);
 

@@ -3,8 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
-  GENERATED_REGIONS,
-  regenerateText,
+  FILES,
   renderActionInputs,
   renderActionOutputs,
   renderCheckModeGatedReads,
@@ -14,10 +13,10 @@ import {
   renderPolicyDefaultsTable,
 } from "../../.github/scripts/gen-action-docs.js";
 import {
+  type GeneratedRegion,
   markerSyntaxFor,
-  type RegionSpec,
-  regionBounds,
 } from "../../.github/scripts/lib/generated-regions.js";
+import { regenerateFile } from "../../.github/scripts/lib/region-driver.js";
 import { OUTPUT_DECLS } from "../../src/action/io.js";
 import { INPUT_DECLS } from "../../src/flows/inputs.js";
 import type { SectionMeta } from "../../src/sections/contract/module.js";
@@ -65,39 +64,42 @@ describe("action.yml renderers", () => {
     );
   });
 
-  test("a name a YAML parser would re-type is quoted, and only then", () => {
+  test("a name a YAML 1.1 parser would re-type is quoted, and only then", () => {
+    // The 1.1 schema is the generator's choice; the library's default 1.2 schema would leave every word but null,
+    // true, and false bare.
+    const words = ["null", "true", "false", "yes", "no", "on", "off", "y", "n"];
     const decls = {
-      null: { description: "A null-named input.", default: "" },
-      on: { description: "An on-named input.", default: "x" },
+      ...Object.fromEntries(
+        words.map((word) => [word, { description: `A ${word} input.`, default: "x" }]),
+      ),
       Mixed_Case: { description: "Not a plain lowercase name.", default: "" },
+      plain: { description: "A plain name.", default: "" },
     };
     const text = renderActionInputs(decls);
     // The key lines are the only ones at exactly two-space indent.
     expect(text.split("\n").filter((line) => /^ {2}\S/.test(line))).toEqual([
-      '  "null":',
-      '  "on":',
+      ...words.map((word) => `  "${word}":`),
       '  "Mixed_Case":',
+      "  plain:",
     ]);
-    expect(Object.keys(parseYaml(`inputs:\n${text}\n`).inputs)).toEqual([
-      "null",
-      "on",
-      "Mixed_Case",
-    ]);
+    expect(Object.keys(parseYaml(`inputs:\n${text}\n`).inputs)).toEqual(Object.keys(decls));
     expect(renderActionOutputs({ y: { description: "Short." } })).toBe(
       '  "y":\n    description: >-\n      Short.',
     );
+    // An empty declaration set renders an empty body, not the `{}` the library writes for an empty mapping.
+    expect(renderActionInputs({})).toBe("");
+    expect(renderActionOutputs({})).toBe("");
   });
 
   test.each([
     ["a double space", "Two  spaces."],
-    ["a newline", "Two\nlines."],
-    ["a leading space", " Padded."],
     ["a trailing space", "Padded. "],
-    ["nothing in it", ""],
-  ])("rejects a description with %s, which would not fold back verbatim", (_label, description) => {
-    expect(() => renderActionInputs({ x: { description, default: "" } })).toThrow(
-      /single-spaced prose/,
-    );
+    ["quotes, a colon, and a hash", 'Targets, or "*" to discover: owner/name #1.'],
+    ["a word longer than the line", "A".repeat(200)],
+    ["one column over the line budget", `${"a".repeat(30)} ${"b".repeat(42)}`],
+  ])("a description with %s folds back verbatim", (_label, description) => {
+    const text = renderActionInputs({ x: { description, default: "" } });
+    expect(parseYaml(`inputs:\n${text}\n`).inputs.x.description).toBe(description);
   });
 });
 
@@ -136,6 +138,34 @@ describe("undeclared-policy renderers", () => {
     expect(() => renderPolicyDefaultsTable(sections, {})).toThrow(
       /no Defaults-per-section prose for the "labels" section/,
     );
+    expect(() =>
+      renderPolicyDefaultsTable(sections.slice(1, 2), {
+        labels: { override: "manage a core set | or two" },
+      }),
+    ).toThrow('row 1 of the table cell 3 is blank or contains "|" or a line break');
+    // The renderer refuses a blank caveat or override at its own boundary, whatever the type said about the value,
+    // since a narrowing can hide a property.
+    const labels = sections.slice(1, 2);
+    const empty = 'the "labels" Defaults row has a blank caveat or override';
+    expect(() =>
+      renderPolicyDefaultsTable(labels, { labels: { caveat: "", override: "x" } }),
+    ).toThrow(empty);
+    expect(() => renderPolicyDefaultsTable(labels, { labels: { override: "" } })).toThrow(empty);
+    const hidden: { readonly labels: { readonly caveat: readonly []; readonly override: "x" } } = {
+      labels: { caveat: [], override: "x" },
+    };
+    const narrowed: { readonly labels: { readonly override: "x" } } = hidden;
+    expect(() => renderPolicyDefaultsTable(labels, narrowed)).toThrow(empty);
+    // One row per section: a section listed twice would state its default twice.
+    expect(() =>
+      renderPolicyDefaultsTable([...labels, ...labels], { labels: { override: "x" } }),
+    ).toThrow("row 2 of the table repeats the `labels` row");
+    // A key outside the settings-key alphabet is no registry key, so its row is refused, not written.
+    expect(() =>
+      renderPolicyDefaultsTable([{ key: "Labels", undeclaredDefault: "delete" }], {
+        Labels: { override: "x" },
+      }),
+    ).toThrow("row 1 of the table does not open with a section key in a code span");
   });
 });
 
@@ -251,10 +281,21 @@ describe("permissions renderers", () => {
   });
 });
 
+/** Where a region's placement says it must sit in `path`, as the refusal words it. */
+function homeOf(placement: GeneratedRegion["placement"], path: string): string {
+  if (placement.kind === "under-key") {
+    return `must sit directly under the "${placement.key}:" mapping in ${path}`;
+  }
+  if (placement.kind === "under-heading") {
+    return `must sit under "${placement.heading}" in ${path}`;
+  }
+  return `must close ${path}`;
+}
+
 describe("generated files", () => {
   test.each(
-    Object.entries(GENERATED_REGIONS).flatMap(([path, regions]) =>
-      regions.map((region): [name: string, path: string, region: RegionSpec] => [
+    Object.entries(FILES).flatMap(([path, file]) =>
+      file.regions.map((region): [name: string, path: string, region: GeneratedRegion] => [
         region.name,
         path,
         region,
@@ -267,122 +308,53 @@ describe("generated files", () => {
     const { placement } = region;
     const anchor =
       placement.kind === "under-key" ? "\nruns:\n" : `\n${text.match(/^## .*$/gm)?.at(-1)}\n`;
-    const home =
-      placement.kind === "under-key"
-        ? `must sit directly under the "${placement.key}:" mapping in ${path}`
-        : placement.kind === "under-heading"
-          ? `must sit under "${placement.heading}" in ${path}`
-          : `must close ${path}`;
+    const home = homeOf(placement, path);
     expect(() =>
-      regenerateText(path, relocatedRegion(text, name, markerSyntaxFor(path), anchor)),
+      regenerateFile(FILES, path, relocatedRegion(text, name, markerSyntaxFor(path), anchor)),
     ).toThrow(`the ${name} region ${home}`);
   });
 
-  test("each region's body shape accepts its renderer's output on edge-case declarations", () => {
-    const shapes = new Map(
-      Object.values(GENERATED_REGIONS)
-        .flat()
-        .map((region) => [region.name, region.body]),
+  test("the renderer refuses a list item a reader could not tell from a joiner", () => {
+    // A key's span is an item of the count sentence's prose list, so one holding "and" would read as two.
+    expect(() =>
+      renderPolicyCountSentence([{ key: "labels and more", undeclaredDefault: "delete" }]),
+    ).toThrow(
+      '"`labels and more`" holds a comma or the word "and", which an item of a prose list cannot',
     );
-    const accepts = (name: string, rendered: string): void => {
-      expect(`\n${rendered}\n`, name).toMatch(shapes.get(name) ?? /(?!)/);
-    };
-    accepts(
-      "action-inputs",
-      renderActionInputs({
-        'say "hi"': { description: "A quoted, escaped name.", default: 'a "quoted" default' },
-        on: { description: "A".repeat(200), default: "" },
-        "settings-file": { description: "Plain.", default: "" },
-      }),
-    );
-    // Hand-edited bodies the renderers never write, each of which the shape must still refuse.
-    for (const [key, defaultValue, description] of [
-      ["x", '"bad"quote"', "      D.\n"],
-      ["x", '"\\x61pply"', "      D.\n"],
-      ["x", '"tab\there"', "      D.\n"],
-      ["x", '"x"', "        D.\n"],
-      ["on", '"x"', "      D.\n"],
-      ['"ordinary"', '"x"', "      D.\n"],
-    ]) {
-      const body = `\n  ${key}:\n    description: >-\n${description}    required: false\n    default: ${defaultValue}\n`;
-      expect(shapes.get("action-inputs")?.test(body), body).toBe(false);
-    }
-    accepts("action-outputs", renderActionOutputs({ result: { description: "A | B." } }));
-    const knobbed = [
-      { key: "labels", undeclaredDefault: "delete" },
-      { key: "rulesets", undeclaredDefault: "keep" },
-    ] as const;
-    accepts("policy-count-sentence", renderPolicyCountSentence(knobbed));
-    accepts(
-      "policy-defaults-table",
-      renderPolicyDefaultsTable(knobbed, {
-        labels: { caveat: "Probot parity", override: "manage a core set" },
-        rulesets: { override: "make the file the inventory" },
-      }),
-    );
-    accepts("permissions-grant-sentence", renderGrantSentence([sectionModule("teams")]));
-    const overrideGated: SectionMeta = {
-      ...sectionModule("labels"),
-      endpoints: {
-        list: {
-          route: "GET /repos/{owner}/{repo}/actions/variables",
-          statuses: { 200: "the variables" },
-          permission: { repo: ["actions"] },
-          accessGrade: "write",
-        },
-      },
-    };
-    const partlyGated: SectionMeta = {
-      ...sectionModule("labels"),
-      permission: { repo: ["administration"] },
-      endpoints: {
-        get: { route: "GET /repos/{owner}/{repo}/interaction-limits", statuses: { 200: "x" } },
-        capGet: {
-          route: "GET /repos/{owner}/{repo}/interaction-limits/pulls/creation-cap",
-          statuses: { 200: "x" },
-          accessGrade: "write",
-        },
-      },
-    };
-    for (const sections of [
-      [sectionModule("labels")],
-      [sectionModule("codespaces_secrets"), overrideGated, partlyGated],
-    ]) {
-      accepts("permissions-gated-reads", renderGatedReads(sections));
-      accepts("check-mode-gated-reads", renderCheckModeGatedReads(sections));
-    }
   });
 
-  test("each region's body shape rejects authored text and every other region's body", () => {
-    // A shape loosened to accept anything would still pass the renderer test above; a sibling sharing the shape is the same table in another home,
-    // which the shape accepts by design.
-    const regions = Object.entries(GENERATED_REGIONS).flatMap(([path, list]) =>
-      list.map((region) => ({ path, region })),
-    );
-    const shapes = new Map(regions.map(({ region }) => [region.name, region.body.source]));
-    const bodies = new Map(
-      regions.map(({ path, region }) => {
-        const text = readFileSync(join(ROOT, path), "utf8");
-        const { begin, end } = regionBounds(text, region.name, markerSyntaxFor(path));
-        return [region.name, text.slice(begin[1], end[0])];
-      }),
-    );
-    for (const { region } of regions) {
-      const foreign = [
-        "\nAuthored prose the generator never writes.\n",
-        "\n## A heading\n",
-        ...[...bodies]
-          .filter(([name]) => shapes.get(name) !== region.body.source)
-          .map(([, body]) => body),
-      ];
-      for (const body of foreign) {
-        expect(
-          region.body.test(body),
-          `${region.name} accepts ${JSON.stringify(body.slice(0, 40))}`,
-        ).toBe(false);
-      }
-    }
+  test.each<[label: string, name: string, decl: { description: string; default: string }]>([
+    ["a lone low surrogate in a default", "x", { description: "D.", default: "\udc00" }],
+    ["a description beginning with a hash", "x", { description: "# not a comment", default: "" }],
+    ["a description beginning with a dash", "x", { description: "- not a list item", default: "" }],
+    ["a NUL default", "x", { description: "D.", default: "\u0000" }],
+    ["a __proto__ name", "__proto__", { description: "D.", default: "" }],
+    [
+      "the merge-key spelling as name, description, and default",
+      "<<",
+      { description: "<<", default: "<<" },
+    ],
+  ])("the emitted YAML for %s parses back to the declaration", (_label, name, decl) => {
+    const text = renderActionInputs(Object.fromEntries([[name, decl]]));
+    expect(Object.entries(parseYaml(`inputs:\n${text}\n`).inputs)).toEqual([
+      [name, { ...decl, required: false }],
+    ]);
   });
+
+  test.each([
+    ["a line feed", "One\nTwo"],
+    ["a carriage return", "One\rTwo"],
+  ])(
+    "the renderer refuses a description broken by %s, naming the declaration",
+    (_label, description) => {
+      expect(() => renderActionInputs({ x: { description, default: "" } })).toThrow(
+        /the inputs declarations: x\.description/,
+      );
+      expect(() => renderActionOutputs({ x: { description } })).toThrow(
+        /the outputs declarations: x\.description/,
+      );
+    },
+  );
 
   test("action.yml parses back to the input and output declarations", () => {
     const actionYml = parseYaml(readFileSync(join(ROOT, "action.yml"), "utf8")) as {

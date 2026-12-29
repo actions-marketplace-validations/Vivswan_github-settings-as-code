@@ -7,12 +7,18 @@
 
 import { err, ok, type Result } from "neverthrow";
 import { z } from "zod";
+import { itemKey } from "../../engine/diff.js";
 import { agree } from "../../text.js";
+import { type DeclaredIssue, duplicateIssues } from "../contract/declared.js";
 import type { EndpointDecl } from "../contract/endpoints.js";
 import { type SectionFailure, sectionFailure } from "../contract/errors.js";
-import { keyedBy } from "../contract/module.js";
-import { exactName, type ListWrite, listSection } from "../shared/list-section.js";
+import { keyedBy } from "../contract/keyed-list.js";
+import { exactName, type ListWrite } from "../shared/list/decl.js";
+import { listSection } from "../shared/list/section.js";
 import { RulesetConfig } from "./schema.js";
+
+// Rules pair by type, as the layered merge does; an actor is one per (type, id) pair, with no single identity field.
+const MATCH_BY = { rules: "type", bypass_actors: ["actor_type", "actor_id"] } as const;
 
 /**
  * The file may use short names ("staging", "templates/*") where the API wants full refs; native
@@ -88,10 +94,29 @@ function repeatedRuleTypes(
 }
 
 /**
- * A summary or a full body: the list and the per-item GET share these fields. The API type leaves
- * `source_type` optional; a body without it reads as repository-owned, the only kind the repository
- * endpoints can write anyway.
+ * One issue per actor a ruleset names again, at that entry: a repeat has no pairing. Each actor is keyed as the
+ * comparison pairs it, and the write carries its actors as stored, so two OrganizationAdmin entries are one actor
+ * whatever their ids.
  */
+function repeatedActorIssues(write: ListWrite<"name">, index: number): DeclaredIssue[] {
+  const actors = Array.isArray(write.bypass_actors) ? write.bypass_actors : [];
+  const named = actors.map((actor, at) => ({
+    identity: itemKey(actor, MATCH_BY.bypass_actors, "bypass_actors", "desired"),
+    at: `bypass_actors[${at}]`,
+  }));
+
+  return duplicateIssues(
+    named,
+    {
+      keyOf: (actor) => actor.identity,
+      describe: (actor) => `${actor.identity} (${actor.at})`,
+      at: (actor) => `[${index}].${actor.at}`,
+    },
+    `bypass actor of the "${write.name}" ruleset`,
+  );
+}
+
+// The list summary and the per-item GET share these fields; a body without source_type reads as repository-owned, the only kind the repository endpoints can write.
 const LiveRuleset = z.looseObject({
   id: z.number(),
   name: z.string(),
@@ -108,6 +133,7 @@ const LiveRuleset = z.looseObject({
     )
     .optional(),
 });
+
 type LiveRuleset = z.infer<typeof LiveRuleset>;
 
 /**
@@ -134,9 +160,6 @@ function comparableRuleset(live: LiveRuleset): Result<LiveRuleset, SectionFailur
   );
 }
 
-// A rule type the vendored spec does not know passes through verbatim (schema.ts UnknownRule), so a
-// typo'd rules[].type reaches GitHub unchanged and comes back as a 422 naming it; a known type's
-// parameters were already checked at parse, so what is left for GitHub is what only the live repository can judge.
 const RULES_HINT =
   'Usually this means a rules[].type GitHub does not recognize (a type the vendored spec does not know passes through verbatim, so a typo reaches GitHub unchanged), or "parameters" the live repository rejects for that rule type';
 
@@ -149,6 +172,7 @@ const ENDPOINTS = {
   create: {
     route: "POST /repos/{owner}/{repo}/rulesets",
     statuses: { 201: "ruleset created" },
+    // An unknown rule type passes through verbatim (schema.ts UnknownRule) and a known type's parameters were checked at parse, so a 422 on a create or an update is what only the live repository can judge.
     hints: { 422: RULES_HINT },
   },
   get: {
@@ -181,23 +205,24 @@ export const rulesetsSection = listSection({
     // parameters and bypass actors as unknown passthrough; the factory proves the body plain at the payload.
     toWrite: (ruleset) => ({ ...normalizeRuleset(ruleset) }) as ListWrite<"name">,
     fromLive: comparableRuleset,
-    // Rules pair by type, as the layered merge does; an actor is one per (type, id) pair, with no single identity field.
-    matchBy: { rules: "type", bypass_actors: ["actor_type", "actor_id"] },
+    matchBy: MATCH_BY,
   },
   replaces: true,
-  // GitHub keeps one rule per type, and the comparison pairs rules by it, so a repeated type is a settings-file mistake.
+  // GitHub keeps one rule per type, and the comparison pairs rules by it and actors by their identity, so a repeat of either is a settings-file mistake.
   conflicts: {
     declared: (writes) =>
       writes.flatMap((write, index) => {
         const repeated = repeatedRuleTypes(write.rules as { readonly type: unknown }[] | undefined);
-        return repeated === undefined
-          ? []
-          : [
-              {
-                path: `[${index}].rules`,
-                message: `the ruleset "${write.name}" lists the ${repeated} more than once, and GitHub keeps one rule per type - declare each type once`,
-              },
-            ];
+        const ruleIssues =
+          repeated === undefined
+            ? []
+            : [
+                {
+                  path: `[${index}].rules`,
+                  message: `the ruleset "${write.name}" lists the ${repeated} more than once, and GitHub keeps one rule per type - declare each type once`,
+                },
+              ];
+        return [...ruleIssues, ...repeatedActorIssues(write, index)];
       }),
   },
   // Only a ruleset the API marks repository-owned is this section's; an inherited one is managed where it is defined.
@@ -219,6 +244,16 @@ export const rulesetsSection = listSection({
             remedy: "grant Administration write",
           },
         ],
+  reported: {
+    id: true,
+    source_type: true,
+    source: true,
+    current_user_can_bypass: true,
+    node_id: true,
+    _links: true,
+    created_at: true,
+    updated_at: true,
+  },
   prose: { undeclaredAction: "DELETE it" },
   layering: { nested: { rules: keyedBy("type") } },
 });

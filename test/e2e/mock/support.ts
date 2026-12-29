@@ -1,10 +1,11 @@
 /**
  * Shared building blocks for the mock's per-endpoint handlers. This module sits at the BOTTOM of the
  * mock's layering: the pipeline, the core-path and merged handler tables, and every section fragment
- * (test/sections/<key>/mock.ts) import it and it imports none of them, so a fragment can depend on it
- * without pulling the whole pipeline in.
+ * (test/sections/<key>/mock.ts, or its family-factory row in sections.ts) import it and it imports none
+ * of them, so a fragment can depend on it without pulling the whole pipeline in.
  */
 
+import { isPlainObject } from "../../../src/plain-data.js";
 import type { SectionKey } from "../../../src/schema.js";
 import {
   type DefinitiveRejection,
@@ -18,8 +19,9 @@ import type {
   TaggedEndpoint,
   TaggedGraphqlOp,
 } from "../../../src/sections/registry.js";
+import { KNOWN_RULE_TYPES } from "../../../src/sections/rulesets/schema.js";
+import { upperKey } from "../../../src/sections/shared/secrets-and-variables/named-scope.js";
 import type { SetupKey, SetupSectionModule } from "../../../src/sections/shared/setup-section.js";
-import { variableKey } from "../../../src/sections/shared/variables-engine.js";
 import { decodeNodeId, mintAppNodeId, mintNodeId } from "./node-id.js";
 import {
   MOCK_SECRETS_KEY_ID,
@@ -32,15 +34,19 @@ import type { MockState } from "./state.js";
 export type Json = Record<string, unknown>;
 
 export interface MockResponse {
+  /** The HTTP status; the pipeline's response guard holds it to the endpoint's declared set or a >= 400 error. */
   status: number;
+
+  /** The JSON body; null or undefined sends an empty one. */
   body: unknown;
+
+  /** Extra response headers, sent beside the content type. */
   headers?: Record<string, string>;
-  /**
-   * Marks a reply that REJECTS a deliberately off-spec request body: settings pass through to the API
-   * verbatim, so scenarios send user typos the schema forbids and the handler answers GitHub's real 4xx.
-   * The OpenAPI validator skips only the request-body SCHEMA check for these; body-presence checks and
-   * response validation still apply.
-   */
+
+  /** The page after this one, when one exists; server.ts renders it as the `Link` header the client walks. */
+  nextPage?: number;
+
+  /** Marks a reply REJECTING a deliberately off-spec request body (settings pass through verbatim, so scenarios send user typos the schema forbids); the OpenAPI validator then skips only the request-body SCHEMA check. */
   requestOffSpec?: boolean;
 }
 
@@ -49,8 +55,12 @@ export interface MockResponse {
  * AFTER the handler returns, so it is not passed here.
  */
 interface HandlerContext {
+  /** The target repository's state, resolved by the pipeline from the request path. */
   state: MockState;
+
+  /** The matched declaration, for the route and the declared statuses. */
   endpoint: TaggedEndpoint;
+
   /**
    * Extraction and routing share one template walk, so a handler cannot disagree with its own ENDPOINTS
    * declaration about a param's position; the raw path is deliberately NOT exposed.
@@ -58,14 +68,16 @@ interface HandlerContext {
    *   token missing from the route   -> throws a mock BUG naming the handler, the route, and the declared tokens
    */
   param(name: string): string;
+
+  /** The query string flattened to one value per key, the last repeat winning. */
   query: Record<string, string>;
+
+  /** The body after the pipeline's allowlist: only the fields GitHub keeps of it (request-body.ts). */
   body: unknown;
-  /**
-   * The request headers, lower-cased names, frozen (requestHeaders in dispatch.ts is the one minter). For the
-   * endpoints whose reply GitHub shapes by media type (the teams probe's 200 body vs bare 204), so a client that
-   * drops its Accept header meets GitHub's real answer here instead of passing.
-   */
+
+  /** Lower-cased and frozen (requestHeaders in dispatch.ts is the one minter), read by the endpoints GitHub shapes by media type (the teams probe's 200 body vs bare 204), so a client that drops its Accept header meets GitHub's real answer. */
   headers: Readonly<Record<string, string>>;
+
   /**
    * For a field GitHub reveals only above the endpoint's own grade (a ruleset's bypass_actors,
    * admin-only), so the mock omits it like GitHub does.
@@ -85,21 +97,52 @@ export type SectionGraphqlHandlers<K extends SectionKey> = Readonly<
 
 // --- Pagination -----------------------------------------------------------
 
+/** The page size GitHub serves a list request that names none. */
+const DEFAULT_PER_PAGE = 30;
+
+/** The page size GitHub clamps every list's per_page to, where the endpoint documents no smaller one. */
+const MAX_PER_PAGE = 100;
+
 /**
- * Slices the way src/github/paginate.ts asks: per_page (100, or the endpoint's declared smaller pageSize)
- * and page=N, stopping on a short chunk. `cap` is the endpoint's documented maximum: GitHub clamps an
- * oversized per_page rather than honoring it, so a capped endpoint never serves more per page.
+ * Slices the way GitHub does: per_page (30 when absent, clamped to 100 or the endpoint's declared smaller pageSize)
+ * and page=N. `cap` is the endpoint's documented maximum: GitHub clamps an oversized per_page rather than
+ * honoring it, so a capped endpoint never serves more per page.
  */
 export function slicePage<T>(
   items: readonly T[],
   query: Record<string, string>,
   cap?: number,
 ): T[] {
-  const requested = clampInt(query.per_page, 100);
-  const perPage = cap === undefined ? requested : Math.min(requested, cap);
-  const page = clampInt(query.page, 1);
+  const { perPage, page } = pageWindow(query, cap);
   const start = (page - 1) * perPage;
   return items.slice(start, start + perPage);
+}
+
+/**
+ * One page of `items` as GitHub serves it: `envelope` wraps the slice (a bare list unless given), and `nextPage`
+ * marks the pages still to come, which server.ts renders as GitHub's `Link: <url>; rel="next"` header. The client's
+ * walk follows that header and nothing else, so a list served without it would end on its first page.
+ */
+export function paged<T>(
+  items: readonly T[],
+  query: Record<string, string>,
+  cap?: number,
+  envelope: (page: T[]) => unknown = (page) => page,
+): MockResponse {
+  const { perPage, page } = pageWindow(query, cap);
+  const response = ok(envelope(slicePage(items, query, cap)));
+  return page * perPage < items.length ? { ...response, nextPage: page + 1 } : response;
+}
+
+function pageWindow(
+  query: Record<string, string>,
+  cap?: number,
+): { perPage: number; page: number } {
+  const requested = clampInt(query.per_page, DEFAULT_PER_PAGE);
+  return {
+    perPage: Math.min(requested, cap ?? MAX_PER_PAGE),
+    page: clampInt(query.page, 1),
+  };
 }
 
 function clampInt(raw: string | undefined, fallback: number): number {
@@ -110,7 +153,7 @@ function clampInt(raw: string | undefined, fallback: number): number {
 // --- Handler helpers ------------------------------------------------------
 
 export function asObject(body: unknown): Json {
-  return body && typeof body === "object" && !Array.isArray(body) ? (body as Json) : {};
+  return isPlainObject(body) ? body : {};
 }
 
 export function ok(body: unknown): MockResponse {
@@ -140,11 +183,7 @@ export function branchPoliciesEnabled(state: MockState, env: string): boolean {
   return flags?.custom_branch_policies === true;
 }
 
-/**
- * ONE handler registered under both teams.org and custom_properties.org, so the two cannot drift.
- * matchEndpoint resolves the shared route to the FIRST declaring section (teams); the custom_properties
- * registration exists for the completeness assertion.
- */
+/** Registered under both teams.org and custom_properties.org so the two cannot drift; matchEndpoint resolves the shared route to the FIRST declaring section (teams), and the custom_properties registration exists for the completeness assertion. */
 export const orgProbeHandler: Handler = ({ state }) => {
   if (state.org === null) {
     return { status: 404, body: { message: "Not Found" } };
@@ -162,7 +201,7 @@ function secretWriteStamp(writeCount: number): string {
 
 /** A secret family's enveloped list page: names and timestamps, never values. */
 export function secretsList(list: Json[], query: Record<string, string>): MockResponse {
-  return ok({ total_count: list.length, secrets: slicePage(list, query) });
+  return paged(list, query, undefined, (page) => ({ total_count: list.length, secrets: page }));
 }
 
 /**
@@ -278,15 +317,20 @@ export function repoVariablesRestHandlers<K extends VariablesFamilyKey>(section:
   const list = (state: MockState): Json[] => state[key];
   const roles: Readonly<Record<VariablesRole, Handler>> = {
     list: ({ state, query }) =>
-      ok({
+      paged(list(state), query, section.endpoints.list.pageSize, (page) => ({
         total_count: list(state).length,
-        variables: slicePage(list(state), query, section.endpoints.list.pageSize),
-      }),
+        variables: page,
+      })),
     create: ({ state, body }) => {
       const payload = asObject(body);
       // GitHub stores variable names uppercased however they are entered.
+      const name = variableName(payload);
+      if (list(state).some((existing) => variableName(existing) === name)) {
+        // Status not in GitHub's docs; the message is GitHub's observed answer.
+        return { status: 409, body: { message: "Already exists - Variable already exists" } };
+      }
       const variable: Json = {
-        name: variableName(payload),
+        name,
         value: payload.value ?? "",
         created_at: "2026-01-01T00:00:00Z",
         updated_at: "2026-01-01T00:00:00Z",
@@ -296,14 +340,14 @@ export function repoVariablesRestHandlers<K extends VariablesFamilyKey>(section:
       return { status: 201, body: {} };
     },
     update: ({ state, param, body }) => {
-      const name = variableKey(param("name"));
+      const name = upperKey(param("name"));
       const variable = list(state).find((v) => variableName(v) === name);
       if (!variable) {
         return { status: 404, body: { message: "Not Found" } };
       }
       const payload = asObject(body);
       if (typeof payload.name === "string") {
-        variable.name = variableKey(payload.name);
+        variable.name = upperKey(payload.name);
       }
       if (payload.value !== undefined) {
         variable.value = payload.value;
@@ -311,7 +355,7 @@ export function repoVariablesRestHandlers<K extends VariablesFamilyKey>(section:
       return noContent();
     },
     remove: ({ state, param }) => {
-      const name = variableKey(param("name"));
+      const name = upperKey(param("name"));
       const index = list(state).findIndex((v) => variableName(v) === name);
       if (index < 0) {
         return { status: 404, body: { message: "Not Found" } };
@@ -379,11 +423,13 @@ export const INTERACTION_ORG_LIMIT = {
   expires_at: "2027-07-01T00:00:00Z",
 } as const;
 
+/** The 409 the repo-level PUT and DELETE answer while an org- or user-level limit is in effect (interaction_limits_org_override). */
 export const INTERACTION_ORG_CONFLICT = {
   status: 409,
   body: { message: "Conflict: an organization or user interaction limit is in effect" },
 } as const;
 
+/** GitHub's documented 405 from both creation-cap endpoints while the cap is unavailable (pull_creation_cap_unavailable). */
 export const CAP_UNAVAILABLE_405 = {
   status: 405,
   body: { message: "Method Not Allowed: the pull request creation cap is not available" },
@@ -439,7 +485,7 @@ function labelName(label: Json): NameKey {
 /** A variable's case-insensitive matching key (GitHub uppercases the match). */
 export function variableName(variable: Json): string {
   // The engine's own mint, so the mock never folds a name differently than the handler does.
-  return variableKey(String(variable.name ?? ""));
+  return upperKey(String(variable.name ?? ""));
 }
 
 export function findLabel(state: MockState, name: string): Json | undefined {
@@ -455,6 +501,7 @@ export const SECRET_SCANNING_UPDATABLE_KEYS = [
   "must_not_match",
 ] as const;
 
+/** GitHub's 412 for a PATCH whose custom_pattern_version is not the stored one: the pattern changed under the client. */
 export const SECRET_SCANNING_STALE_VERSION = {
   status: 412,
   body: { message: "Precondition Failed: the custom pattern was modified" },
@@ -529,10 +576,7 @@ export function maskHookSecret(hook: Json): Json {
   return config.secret === undefined ? hook : { ...hook, config: maskedConfig(config) };
 }
 
-/**
- * GitHub's reply to a grant PUT whose `permission` the owner's repository does not take (state.ts, grantablePermission).
- * The schema types the field as a free string, so the body is off the documented contract, not the schema.
- */
+/** GitHub's reply to a grant PUT whose `permission` the owner's repository does not take (state.ts, grantablePermission); the schema types the field as a free string, so the body is off the documented contract, not the schema. */
 export const PERMISSION_NOT_GRANTABLE: MockResponse = {
   status: 422,
   body: { message: "Validation Failed", errors: [{ field: "permission", code: "invalid" }] },
@@ -555,37 +599,8 @@ export function storedKeyMaterial(key: string): string {
   return match ? `${match[1]} ${match[2]}` : key.trim();
 }
 
-/**
- * Mock-only realism: the runtime never consults this list (an unknown rules[].type passes through verbatim);
- * it exists so a typo'd type answers GitHub's real 422 shape instead of being stored silently. A lockstep test
- * (openapi/validate.test.ts) pins it to the descriptor's rules[].type enums, and rulesets-schema.test.ts
- * pins the schema's KNOWN_RULE_TYPES to it.
- */
-export const RULESET_RULE_TYPES = new Set([
-  "creation",
-  "update",
-  "deletion",
-  "required_linear_history",
-  "merge_queue",
-  "required_deployments",
-  "required_signatures",
-  "pull_request",
-  "required_status_checks",
-  "non_fast_forward",
-  "commit_message_pattern",
-  "commit_author_email_pattern",
-  "committer_email_pattern",
-  "branch_name_pattern",
-  "tag_name_pattern",
-  "workflows",
-  "code_scanning",
-  "copilot_code_review",
-  "license_compliance_scanning",
-  "file_path_restriction",
-  "max_file_path_length",
-  "file_extension_restriction",
-  "max_file_size",
-]);
+/** Mock-only realism: the runtime never refuses a rules[].type (an unknown one passes through verbatim), so this set answers GitHub's real 422 for a typo'd type instead of storing it silently; KNOWN_RULE_TYPES is generated from the descriptor. */
+const RULESET_RULE_TYPES: ReadonlySet<string> = new Set(KNOWN_RULE_TYPES);
 
 /** GitHub's 422 for an unrecognized rules[].type, or null when all types are real. */
 export function invalidRuleTypeResponse(body: unknown, docAnchor: string): MockResponse | null {

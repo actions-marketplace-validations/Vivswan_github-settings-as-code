@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { executePlan } from "../../../src/engine/execute.js";
 import type { GitHubClient } from "../../../src/github/api.js";
 import { actionsVariablesSection } from "../../../src/sections/actions_variables/index.js";
-import type { SectionInput } from "../../../src/sections/contract/module.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import { planContext } from "../../../src/sections/contract/plan.js";
-import { variableKey } from "../../../src/sections/shared/variables-engine.js";
-import { MockApi } from "../../mock-api.js";
+import { upperKey } from "../../../src/sections/shared/secrets-and-variables/named-scope.js";
+import { MockApi, withListing } from "../../mock-api.js";
 import { provePlanIdempotent } from "../plan-idempotence.js";
 import { REPO, unwrap } from "../section-run.js";
 import { validatedInput } from "../validated-input.js";
@@ -52,7 +52,7 @@ async function apply(api: GitHubClient, declared: Declared) {
 function liveRepo(
   variables: Array<{ name: string; value: string }>,
 ): GitHubClient & { writes: string[] } {
-  return {
+  return withListing({
     writes: [],
     async tryRequest(method, path, payload) {
       if (method === "GET") {
@@ -61,7 +61,7 @@ function liveRepo(
       const body = payload as { name?: string; value: string };
       const name = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1));
       if (method === "POST") {
-        variables.push({ name: variableKey(body.name ?? ""), value: body.value });
+        variables.push({ name: upperKey(body.name ?? ""), value: body.value });
       } else if (method === "PATCH") {
         const target = variables.find((v) => v.name === name);
         if (target === undefined) {
@@ -80,7 +80,7 @@ function liveRepo(
     async tryGraphql() {
       throw new Error("the actions_variables section issues no GraphQL");
     },
-  };
+  });
 }
 
 describe("actions_variables", () => {
@@ -278,4 +278,24 @@ describe("actions_variables", () => {
       ),
     ]);
   });
+
+  test.each([
+    ["the variable is missing", []],
+    ["the live variable carries no timestamp", [{ name: "DEPLOY_REGION", value: "us-east-1" }]],
+  ] as Array<[string, Array<{ name: string; value: string }>]>)(
+    "a declared created_at, which GitHub only reports, is named once when %s",
+    async (_state, live) => {
+      // The engine is shared with the environments section's nested variables: without the note a copied timestamp drifts on every check unexplained.
+      const variable = {
+        name: "DEPLOY_REGION",
+        value: "us-east-1",
+        created_at: "2026-01-01T00:00:00Z",
+      };
+      const result = await plan(new MockApi(listRoute(live)), [variable as never]);
+      expect(result.notes).toEqual([
+        'actions_variables[DEPLOY_REGION]: "created_at" is a value GitHub reports, not a setting it accepts ' +
+          "(the GET returns it, neither the POST nor the PATCH takes it), so a declared value that differs from the live one drifts on every check and its update re-runs on every apply without converging; remove it from the settings file",
+      ]);
+    },
+  );
 });

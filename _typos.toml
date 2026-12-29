@@ -27,7 +27,6 @@ extend-ignore-re = [
 PATCHed = "PATCHed"
 DELETEd = "DELETEd"
 DELETEs = "DELETEs"
-DELETEing = "DELETEing"
 # the class age-encryption exports, and the variable that holds one.
 Encrypter = "Encrypter"
 encrypter = "encrypter"
@@ -39,8 +38,7 @@ R_kgDOnotOurs = "R_kgDOnotOurs"
 # valid spelling (the dictionary prefers "unparsable"); the harness's
 # UNPARSEABLE_YAML fixture pool and comments in src and test use it.
 unparseable = "unparseable"
-# "look-alikes": the near-miss fixtures in test/scripts/generated-regions.test.ts
-# and test/docs/guides.test.ts.
+# "look-alikes": the near-miss fixtures in test/scripts/generated-regions.test.ts.
 alikes = "alikes"
 
 # Deliberate misspellings that are negative test input, allowed only where the
@@ -48,9 +46,10 @@ alikes = "alikes"
 # matches type globs against the file NAME, never the path, hence these shapes.
 [type.fixtures]
 extend-glob = [
-  "*.test.ts",       # unit tests under test/
-  "generators.ts",   # the fuzz generators (test/e2e and the per-section fragments)
-  "*-rejected.yml",  # e2e scenarios whose input is rejected on purpose
+  "*.test.ts",            # unit tests under test/
+  "generators.ts",        # the per-section fuzz fragments, test/sections/*/generators.ts
+  "invalid-settings.ts",  # the e2e catalog of settings files rejected on purpose
+  "*-rejected.yml",       # e2e scenarios whose input is rejected on purpose
 ]
 
 [type.fixtures.extend-words]
@@ -68,11 +67,12 @@ reslut = "reslut"           # output name the Io port rejects at compile time (@
 extend-glob = ["migrating-from-probot.md"]
 extend-ignore-re = ['`permision: maintain`', '"permision"']
 
-# The layering guide and the v2-to-v3 guide quote the messages the validator prints
-# for an unknown key, each built around a deliberately misspelled example. Only the
-# quoted spans are allowed; the word in running prose still fails.
+# The layering guide and the v2-to-v3 guide (its index and its refusals-lists page)
+# quote the messages the validator prints for an unknown key, each built around a
+# deliberately misspelled example. Only the quoted spans are allowed; the word in
+# running prose still fails.
 [type.layering-guide]
-extend-glob = ["layering.md", "v2-to-v3.md"]
+extend-glob = ["layering.md", "v2-to-v3.md", "refusals-lists.md"]
 extend-ignore-re = [
   'section: lables \(known',  # the unknown top-level section message: the section name it echoes
   'declares "permision"',   # the closed-section entry bullet: the unrecognized key the message echoes

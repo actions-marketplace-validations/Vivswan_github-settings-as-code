@@ -25,6 +25,7 @@ type FieldlessCode = {
   [C in Problem["code"]]: keyof ProblemOf<C> extends "code" ? C : never;
 }[Problem["code"]];
 
+/** Every code whose problem is the code alone, so its specimen needs no field. */
 const FIELDLESS: Record<FieldlessCode, true> = {
   "input-report-key-missing": true,
   "input-rendered-file-missing": true,
@@ -42,15 +43,19 @@ const FIELDLESS: Record<FieldlessCode, true> = {
   "repos-input-wildcard-mixed": true,
 };
 
+/** The section keys as the unknown-sections lines list them. */
 const KNOWN = SECTION_KEYS.join(", ");
 
+/** The sentence every malformed-section-entries line ends with. */
 const PASSTHROUGH =
   "Fix these values in the settings file (only the named keys are validated; extra fields pass " +
   "through, except in closed sections and strict nested objects like actions.cache, which reject " +
   "unrecognized keys)";
 
+/** The sentence a transient discovery failure's line ends with. */
 const RERUN = "This is not a permission problem; re-run, and retry later if it persists";
 
+/** The sentence a discovery refusal under a non-user token ends with. */
 const PAT =
   "Discovery needs a user PAT; the workflow GITHUB_TOKEN and GitHub App installation tokens " +
   'cannot enumerate a user\'s repositories. List the target repositories explicitly in the "repos" input';
@@ -127,8 +132,15 @@ const SPECIMENS = {
     'the "affiliation" input entry "member" is not a supported affiliation, so discovery cannot build the /user/repos query. Use a comma-separated list of "owner", "collaborator", "organization_member"',
   ],
   "input-exclude-pattern-invalid": [
-    { code: "input-exclude-pattern-invalid", pattern: "a/b/c" },
-    'the "exclude" input pattern "a/b/c" can never match an owner/name repository: a pattern takes at most one "/", with a non-empty glob on each side of it. Use "<name-glob>" or "<owner-glob>/<name-glob>", where "*" matches any characters',
+    {
+      code: "input-exclude-pattern-invalid",
+      pattern: "a/b/c",
+      reason: 'it takes at most one "/", with a non-empty glob on each side of it',
+    },
+    'the "exclude" input pattern "a/b/c" is not a usable glob: it takes at most one "/", with a non-empty glob ' +
+      'on each side of it. Write "<name-glob>" or "<owner-glob>/<name-glob>", where a glob is letters, digits, ' +
+      '".", "-", "_", "*", "?", and the classes "[abc]", "[!abc]", or "[^abc]" over those characters, with one ' +
+      'optional leading "!" negating the whole pattern',
   ],
   "discovery-filters-without-wildcard": [
     { code: "discovery-filters-without-wildcard", filters: ["forks"], targets: "single-repo" },
@@ -289,7 +301,9 @@ const SPECIMENS = {
       ],
     },
     'repos-dir "repos" has 4 invalid settings files:\n' +
-      '- repos/o/a b.yml resolves to the target "o/a b", which is not a valid owner/name slug. Rename the file so <owner> and <name> contain only letters, digits, dots, underscores, and dashes\n' +
+      '- repos/o/a b.yml resolves to the target "o/a b", which is not a valid owner/name slug. ' +
+      "Rename the file so <owner> and <name> contain only letters, digits, dots, underscores, and " +
+      'dashes, and neither is "." or ".."\n' +
       "- duplicate target o/x: defined by both repos/o/x.yml and repos/x.yml. Keep exactly one settings file per repository\n" +
       "- cannot resolve repos/api.yml, repos/web.yml: top-level repos-dir files use the current repository's owner, which is unknown outside GitHub Actions. Use the <owner>/<name>.yml layout instead",
   ],
@@ -366,7 +380,9 @@ describe("describeProblem", () => {
         reposDir: "repos",
         files: [{ kind: "not-a-slug", filePath: "repos/o/a b.yml", slug: "o/a b" }],
       },
-      'repos-dir "repos" has 1 invalid settings file:\n- repos/o/a b.yml resolves to the target "o/a b", which is not a valid owner/name slug. Rename the file so <owner> and <name> contain only letters, digits, dots, underscores, and dashes',
+      'repos-dir "repos" has 1 invalid settings file:\n- repos/o/a b.yml resolves to the target ' +
+        '"o/a b", which is not a valid owner/name slug. Rename the file so <owner> and <name> contain ' +
+        'only letters, digits, dots, underscores, and dashes, and neither is "." or ".."',
     ],
     [
       "one render-only input reads in the singular",
@@ -455,7 +471,7 @@ describe("describeProblem", () => {
       'layer "repo": _layering must be one of "replace", "shallow", "deep"; got a boolean',
     ],
     [
-      "a tagged value where a list belongs is described by its class",
+      "a tagged value where a list belongs is named as validation names it, with the YAML tag that produces it",
       {
         code: "layer-wrong-shape",
         layer: "repo",
@@ -463,7 +479,7 @@ describe("describeProblem", () => {
         expected: "a list of mappings or an {_undeclared, entries} wrapper",
         actual: new Date(0),
       },
-      'layer "repo": milestones must be a list of mappings or an {_undeclared, entries} wrapper; got a Date value',
+      'layer "repo": milestones must be a list of mappings or an {_undeclared, entries} wrapper; got a Date, e.g. from a YAML !!timestamp tag',
     ],
   ])("renders the variant: %s", (_what, problem, line) => {
     expect(describeProblem(problem)).toBe(line);

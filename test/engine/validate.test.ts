@@ -105,7 +105,7 @@ describe("section shape validation", () => {
         issue === null
           ? ok(structuredClone(doc))
           : err({ code: "settings-malformed-sections" as const, source: "f.yml", issues: [issue] });
-      expect(validateSectionShapes(doc, "f.yml")).toEqual(expected);
+      expect<unknown>(validateSectionShapes(doc, "f.yml")).toEqual(expected);
     },
   );
 
@@ -113,7 +113,7 @@ describe("section shape validation", () => {
     // The environments slice refuses a singular `secret` key by name; the null rewrite has nothing truer to say.
     expect(issuesOf({ environments: [{ name: "prod", secret: null }] })).toEqual([
       expect.stringMatching(
-        /^environments\[0\]\.secret: environment secrets belong under the entry's `secrets` list/,
+        /^environments\[0\]\.secret: environment secrets belong under the entry's "secrets" list/,
       ),
     ]);
   });
@@ -137,7 +137,7 @@ describe("section shape validation", () => {
       { _layering: "replace", pages: { source: { branch: "main" } } },
       "f.yml",
     );
-    expect(verdict).toEqual(ok({ pages: { source: { branch: "main" } } }));
+    expect<unknown>(verdict).toEqual(ok({ pages: { source: { branch: "main" } } }));
   });
 });
 
@@ -236,7 +236,7 @@ describe("YAML-tagged values are rejected anywhere in a section", () => {
     [
       "a symbol-keyed mapping",
       { ok: true, [Symbol("hidden")]: 1 },
-      "a mapping with a symbol-keyed property, which JSON drops",
+      "a symbol-keyed property, which JSON drops",
     ],
     [
       "a list of a subclass",
@@ -318,7 +318,7 @@ describe("secret values are judged at validation, under the document's provenanc
     expect(
       issuesOf({ webhooks: [{ config: { url: "https://x.test/h", secret: "prefix-$TOKEN" } }] }),
     ).toEqual([
-      'webhooks: the webhook "https://x.test/h" config.secret embeds $TOKEN without being a whole-value reference; it would otherwise ship verbatim as the secret. Make the entire value a single $NAME reference',
+      'webhooks: the webhook "https://x.test/h" config.secret embeds a $NAME reference without being a whole-value reference; it would otherwise ship verbatim as the secret. Make the entire value a single $NAME reference',
     ]);
   });
 
@@ -608,7 +608,7 @@ describe("every parse error in a document is reported in one run", () => {
       ],
     ],
     [
-      "a failed entry and a rule the section attaches to its loosened list (branches wildcard keys)",
+      "a failed entry and a rule the section attaches to its routed list (branches wildcard keys)",
       {
         branches: [
           { name: 1, protection: null },

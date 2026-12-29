@@ -1,17 +1,40 @@
 import { describe, expect, test } from "bun:test";
+import { err, ok } from "neverthrow";
 import {
   type CentralTarget,
   dedupeTargets,
+  parseRepoSlug,
   type RemoteTarget,
 } from "../../src/discovery/targets.js";
 
+describe("parseRepoSlug", () => {
+  // GitHub names no owner or repository "." or "..", and as path segments they resolve a request elsewhere:
+  // /repos/../x/labels is /x/labels once the URL is normalized. Nothing but this boundary keeps them out.
+  test.each<[string, ReturnType<typeof parseRepoSlug>]>([
+    ["a.b/c.d", ok({ owner: "a.b", name: "c.d", slug: "a.b/c.d" })],
+    [".a/b.", ok({ owner: ".a", name: "b.", slug: ".a/b." })],
+    ["../x", err({ code: "repo-slug-invalid", value: "../x" })],
+    ["./x", err({ code: "repo-slug-invalid", value: "./x" })],
+    ["x/..", err({ code: "repo-slug-invalid", value: "x/.." })],
+    ["x/.", err({ code: "repo-slug-invalid", value: "x/." })],
+  ])("%s -> %p", (raw, result) => {
+    expect(parseRepoSlug(raw)).toEqual(result);
+  });
+});
+
 describe("dedupeTargets", () => {
-  const central: CentralTarget[] = [
-    { slug: "o/x", source: "central", origin: "repos/x.yml", filePath: "repos/x.yml" },
-  ];
+  const ref = (slug: string) => parseRepoSlug(slug)._unsafeUnwrap();
+  const centralX: CentralTarget = {
+    repo: ref("o/x"),
+    source: "central",
+    origin: "repos/x.yml",
+    filePath: "repos/x.yml",
+  };
+  const remoteZ: RemoteTarget = { repo: ref("o/z"), source: "remote", origin: 'the "repos" input' };
+  const central = [centralX];
   const remote: RemoteTarget[] = [
-    { slug: "O/X", source: "remote", origin: 'the "repos" input' },
-    { slug: "o/z", source: "remote", origin: 'the "repos" input' },
+    { repo: ref("O/X"), source: "remote", origin: 'the "repos" input' },
+    remoteZ,
   ];
   const IGNORED = 'the entry for the same repository from the "repos" input is ignored';
 
@@ -39,10 +62,7 @@ describe("dedupeTargets", () => {
   ])("%s", (_case, display, isRedacted, expected) => {
     const notices: string[] = [];
     const merged = dedupeTargets(central, remote, (m) => notices.push(m), display, isRedacted);
-    expect(merged).toEqual([
-      { slug: "o/x", source: "central", origin: "repos/x.yml", filePath: "repos/x.yml" },
-      { slug: "o/z", source: "remote", origin: 'the "repos" input' },
-    ]);
+    expect(merged).toEqual([centralX, remoteZ]);
     expect(notices).toEqual([expected]);
   });
 });

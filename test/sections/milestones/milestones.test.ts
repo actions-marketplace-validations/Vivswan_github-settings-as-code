@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { SectionInput } from "../../../src/sections/contract/module.js";
+import type { SectionInput } from "../../../src/sections/contract/declared.js";
 import { planContext } from "../../../src/sections/contract/plan.js";
 import { milestonesSection } from "../../../src/sections/milestones/index.js";
 import { MockApi } from "../../mock-api.js";
@@ -9,7 +9,6 @@ import { REPO, unwrap } from "../section-run.js";
 import { validatedInput } from "../validated-input.js";
 import { githubStoresDueOn, milestonesMockHandlers } from "./mock.js";
 
-/** Closed milestones are listed too: the read asks for state=all. */
 const LIST = "GET /repos/o/r/milestones?state=all&per_page=100&page=1";
 const liveMilestones = [
   { number: 1, title: "v1", description: null, state: "open", due_on: null },
@@ -61,6 +60,7 @@ describe("milestones", () => {
       notes: [KEEP_NOTE],
       drift: [],
     });
+    // state=all: closed milestones are listed too.
     expect(api.calls.map((c) => `${c.method} ${c.path}`)).toEqual([LIST]);
   });
 

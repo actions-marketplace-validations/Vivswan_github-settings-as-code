@@ -1,7 +1,7 @@
 sections_table:
   endpoints: POST/PUT/DELETE pages
   notes: >-
-    `build_type: workflow` or `legacy` + source, `cname`, `https_enforced`, `public` (GHEC site
+    `build_type: legacy` or `workflow` + source, `cname`, `https_enforced`, `public` (GHEC site
     visibility); `pages: null` disables the site
 coverage:
   - area: "[GitHub Pages](https://docs.github.com/en/rest/pages/pages)"
@@ -14,6 +14,10 @@ coverage:
         POST /repos/{owner}/{repo}/pages (create accepts only build_type/source) then PUT for the
         rest; existing sites get straight PUT passthrough; pages: null issues DELETE, mirroring
         branches' protection: null.
+      - >-
+        The create requires build_type or source, so a declaration with neither, against a repository
+        without a site, sends no write: check reports drift naming the fix (declare build_type or
+        source), and apply reports the same line as a notice and changes nothing.
       - >-
         In a mode: render fold, pages: null is written as the section's value even over a lower
         layer's pages declaration, so the rendered file turns the site off (the layering guide owns
@@ -28,8 +32,9 @@ coverage:
     notes:
       - >-
         Parsing the file refuses the fields only the site GET reports (url, html_url, status,
-        custom_404, protected_domain_state, pending_domain_unverified_at, https_certificate) and a
-        source.path other than / or /docs, the only directories Pages publishes from.
+        custom_404, protected_domain_state, pending_domain_unverified_at, https_certificate), a
+        source.path other than / or /docs, the only directories Pages publishes from, and an empty
+        mapping, which the update endpoint rejects; the published schema carries the same three.
       - >-
         Sent, GitHub would drop the fields and report them as drift on every run, and the path would
         422 at apply.
@@ -52,8 +57,10 @@ coverage:
         drift with no note.
 schema:
   SettingsFile.pages: GitHub Pages configuration; null disables Pages on the repository.
-  PagesConfig: "GitHub Pages site configuration; use `pages: null` to disable the site."
-  PagesConfig.build_type: '"workflow" (GitHub Actions) or "legacy" (branch).'
+  PagesConfig: >-
+    GitHub Pages site configuration; use `pages: null` to disable the site. A repository without a
+    site gets one only from a declared build_type or source.
+  PagesConfig.build_type: '"legacy" (branch) or "workflow" (GitHub Actions).'
   PagesConfig.source: The update PUT requires both branch and path when source is sent.
   PagesConfig.source.branch: The branch Pages publishes from.
   PagesConfig.source.path: "The directory within the branch Pages publishes: / or /docs."

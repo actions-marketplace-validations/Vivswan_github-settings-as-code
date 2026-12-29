@@ -1,30 +1,30 @@
 /**
  * The parse-time rules the two setup slices (code scanning default setup, code quality setup) share:
  * what the settings file alone shows to be wrong is refused here, naming the key and the fix, instead
- * of surfacing as a 422 at apply or as drift that never converges. Imports only zod, the text leaf, and
- * the raw-value readers, like schema-helpers.ts, so the slices src/schema.ts composes stay free of import cycles.
+ * of surfacing as a 422 at apply or as drift that never converges. Imports only leaf modules, like
+ * schema-helpers.ts, so the slices src/schema.ts composes stay free of import cycles.
  */
 
 import { z } from "zod";
+import { describeValue } from "../../plain-data.js";
 import { agree } from "../../text.js";
-import { siblingText } from "./raw-values.js";
 
 type Names = readonly [string, ...string[]];
 
 /**
  * A setup's `languages` vocabulary: what its PATCH accepts, and what only its GET reports. Declared
- * `as const satisfies SetupLanguages`, so the slice's inferred type keeps the literal names.
+ * `as const satisfies SetupLanguages`, so the slice's inferred type keeps the literal names. A GET-only
+ * name folds onto the declarable name it stands for, or onto null when it has none and is left out with
+ * a note wherever it is read:
+ *
+ *   javascript, typescript -> "javascript-typescript"   (code scanning)
+ *   rust                   -> null                      (code quality)
  */
 export interface SetupLanguages<Declarable extends Names = Names> {
   /** The PATCH body's enum; the slice's `languages` items and the published schema come from it. */
   readonly declarable: Declarable;
-  /**
-   * The GET's names the PATCH does not take, each with the declarable name it folds onto, or null
-   * when it has none and is left out with a note wherever it is read.
-   *
-   *   javascript, typescript -> "javascript-typescript"   (code scanning)
-   *   rust                   -> null                      (code quality)
-   */
+
+  /** The GET's names the PATCH does not take, each with its fold (the rows above). */
   readonly getOnly: Readonly<Record<string, string | null>>;
 }
 
@@ -73,7 +73,7 @@ export function languagesSchema<const Declarable extends Names>(
 }
 
 /** Both GETs report these and neither PATCH accepts them, so a declared value could only drift. */
-const GET_ONLY_KEYS = ["schedule", "updated_at"] as const;
+export const GET_ONLY_KEYS = ["schedule", "updated_at"] as const;
 
 interface RunnerFields {
   readonly runner_type?: "standard" | "labeled";
@@ -81,8 +81,8 @@ interface RunnerFields {
 }
 
 /**
- * For the setup slice's `.superRefine`. Only the loosen()ed clone, which keeps unknown keys, parses
- * documents, so the GET-only keys are read off the parsed record.
+ * The setup slice's rule(). The open() slice keeps unknown keys, so the GET-only keys are read
+ * off the parsed record.
  *
  *   schedule / updated_at declared        -> refused: the PATCH has no such field
  *   runner_type: labeled, no runner_label -> refused: GitHub needs the label to pick the runner
@@ -112,7 +112,7 @@ export function refineSetup(declared: RunnerFields, refineCtx: z.RefinementCtx):
     const under =
       runner_type === undefined
         ? "without runner_type"
-        : `under runner_type: ${siblingText(runner_type)}`;
+        : `under runner_type: ${describeValue(runner_type)}`;
     refineCtx.addIssue({
       code: "custom",
       path: ["runner_label"],

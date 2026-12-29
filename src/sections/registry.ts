@@ -6,6 +6,7 @@
  *   adding a section: create sections/<key>/ -> add the key to SECTION_KEYS in schema.ts -> add one line here
  */
 
+import { err, ok } from "neverthrow";
 import type { z } from "zod";
 import { type ListSection, SECTION_KEYS, type SectionKey } from "../schema.js";
 import type { DeepReadonly, MustBeNever } from "../types.js";
@@ -21,21 +22,22 @@ import { codeQualitySetupSection } from "./code_quality_setup/index.js";
 import { codeScanningDefaultSetupSection } from "./code_scanning_default_setup/index.js";
 import { codespacesSecretsSection } from "./codespaces_secrets/index.js";
 import { collaboratorsSection } from "./collaborators/index.js";
+import type { ValidatedInput } from "./contract/declared.js";
 import type { EndpointDecl } from "./contract/endpoints.js";
 import type { GraphqlOpDecl } from "./contract/graphql.js";
+import type { KeyedListLayering } from "./contract/keyed-list.js";
 import {
   type DeclaresRead,
   deepFreeze,
   type EndpointDict,
   freezeDeclarations,
   type GraphqlDict,
-  type KeyedListLayering,
   type ORG_PROBE,
   type SectionModule,
-  type ValidatedInput,
 } from "./contract/module.js";
 import { gatedByOwner } from "./contract/owner.js";
 import type { PlanContext, SnapshotContext } from "./contract/plan.js";
+import { plannedPathRefusal } from "./contract/requests.js";
 import { customPropertiesSection } from "./custom_properties/index.js";
 import { dependabotSecretsSection } from "./dependabot_secrets/index.js";
 import { deployKeysSection } from "./deploy_keys/index.js";
@@ -208,39 +210,46 @@ export type SectionGraphqlKey<K extends SectionKey = SectionKey> = {
     : never;
 }[K];
 
-/**
- * Erasure must go through THIS mapped annotation: the compiler relates SectionModule<K> to
- * SectionModule<SectionKey> by variance, while a literal module's closedSurface compared structurally
- * against the union-collapsed wide form would be rejected.
- */
+// Erasure goes through this mapped annotation: the compiler relates SectionModule<K> to SectionModule<SectionKey> by variance, while a literal module's closedSurface compared structurally against the union-collapsed wide form is rejected.
 const byKeyErased: { [K in SectionKey]: SectionModule<K> } = byKey;
 
 /**
- * The runtime twin of PlanContext's key brand, for a JavaScript consumer and the erased roster (SECTIONS
- * is homogeneous, so the brand cannot tell two of its members apart): a handler given another section's
- * context would otherwise fail on its first read with an undefined port. A rejection, not a throw, so
- * the handler's promise contract holds for a consumer's `.catch()`. Each arm calls the module's own
- * property at call time: handlers read `this`, and a test stubs the module while the engine holds this.
+ * The two refusals every handler passes at the registry door. A foreign context: the runtime twin of PlanContext's
+ * key brand, for a JavaScript consumer and the erased roster (SECTIONS is homogeneous, so the brand cannot tell two
+ * members apart); a handler given another section's context would fail on its first read with an undefined port.
+ * A plan holding a write whose path cannot be built (plannedPathRefusal), so the section is refused whole.
+ *
+ *   refusal as a rejection         -> a synchronous throw would escape a consumer's `.catch()`
+ *   module property read per call  -> handlers read `this`, and a test stubs the module while the engine holds this
  */
-function refusingForeignContexts<K extends SectionKey>(module: SectionModule<K>): SectionModule<K> {
-  const refusal = (ctx: PlanContext, handler: "plan" | "snapshot"): Error | null =>
+function refusingAtTheDoor<K extends SectionKey>(module: SectionModule<K>): SectionModule<K> {
+  const foreign = (ctx: PlanContext, handler: "plan" | "snapshot"): string | null =>
     ctx.section === module.key
       ? null
-      : new Error(
-          `${module.key}.${handler}() was given the context built for section "${ctx.section}"; build it from this module: ` +
-            `${handler}Context(sectionModule("${module.key}"), api, repo${handler === "plan" ? "" : ", onMissingPermission"})`,
-        );
+      : `${module.key}.${handler}() was given the context built for section "${ctx.section}"; build it from this module: ` +
+        `${handler}Context(sectionModule("${module.key}"), api, repo${handler === "plan" ? "" : ", onMissingPermission"})`;
   return {
     ...module,
     plan: (ctx, desired) => {
-      const error = refusal(ctx, "plan");
-      return error === null ? module.plan(ctx, desired) : Promise.reject(error);
+      const problem = foreign(ctx, "plan");
+      if (problem !== null) {
+        return Promise.reject(new Error(`BUG: ${problem}`));
+      }
+
+      return module.plan(ctx, desired).then((planned) =>
+        planned.andThen((plan) => {
+          const refusal = plannedPathRefusal(module, ctx, plan.ops);
+          return refusal === undefined ? ok(plan) : err(refusal);
+        }),
+      );
     },
     ...(hasSnapshot(module)
       ? {
           snapshot: (ctx: SnapshotContext<EndpointDict, GraphqlDict, K>) => {
-            const error = refusal(ctx, "snapshot");
-            return error === null ? module.snapshot(ctx) : Promise.reject(error);
+            const problem = foreign(ctx, "snapshot");
+            return problem === null
+              ? module.snapshot(ctx)
+              : Promise.reject(new Error(`BUG: ${problem}`));
           },
         }
       : {}),
@@ -253,22 +262,15 @@ function hasSnapshot<K extends SectionKey>(
   return module.snapshot !== undefined;
 }
 
-/**
- * The one door out of src/sections: the engine, the library, and the roster below all reach a module
- * through it, so the owner gate (contract/owner.ts) and the foreign-context refusal are applied here once
- * and not in 26 handlers, and so is the freeze (freezeDeclarations): the wrapper shares its declaration
- * objects with the source module, so those are deep-frozen in place, while only the wrapper object is
- * shallow-frozen (a test can still stub the source's handlers). The freeze lives here rather than in a
- * definition helper because the modules arrive by several routes (literal objects, listSection, the
- * secrets, variables, and setup factories).
- */
+// The one door out of src/sections: the owner gate, the door refusals, and the freeze are applied here once, not in 26 handlers, since modules arrive by several routes (literals, listSection, the factories) and no definition helper sees them all.
 const guarded: { [K in SectionKey]: SectionModule<K> } = Object.fromEntries(
   SECTION_KEYS.map((key) => [
     key,
-    freezeDeclarations(refusingForeignContexts(gatedByOwner(byKeyErased[key]))),
+    freezeDeclarations(refusingAtTheDoor(gatedByOwner(byKeyErased[key]))),
   ]),
 ) as { [K in SectionKey]: SectionModule<K> };
 
+/** Every gated module, in SECTION_KEYS order: the execution order. */
 export const SECTIONS: readonly SectionModule[] = SECTION_KEYS.map((key) => guarded[key]);
 
 export function sectionShape(key: SectionKey): z.ZodType {

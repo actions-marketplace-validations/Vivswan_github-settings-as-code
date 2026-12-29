@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ok, type Result } from "neverthrow";
+import { err, ok, type Result } from "neverthrow";
 import {
   LIST_SECTIONS,
   type SECTION_KEYS,
@@ -20,14 +20,13 @@ import type {
   GraphqlOpDecl,
   GraphqlPaginatedReadDecl,
 } from "../../src/sections/contract/graphql.js";
-import {
-  denialPosture,
-  type GraphqlDict,
-  planningReads,
-  type SectionContext,
-  type SectionMeta,
-  type SectionModule,
+import type {
+  GraphqlDict,
+  SectionContext,
+  SectionMeta,
+  SectionModule,
 } from "../../src/sections/contract/module.js";
+import { denialPosture, planningReads } from "../../src/sections/contract/operations.js";
 import { grantFor, type SectionPermission } from "../../src/sections/contract/permissions.js";
 import type {
   PlanContext,
@@ -78,7 +77,7 @@ describe("section permissions", () => {
   });
 
   test("every nested list whose wrapper takes _undeclared declares the default the resolution fills, and no other does", () => {
-    // engine/layers.ts resolves a nested list only where its declaration carries undeclaredDefault: a knobbed nested
+    // engine/undeclared.ts resolves a nested list only where its declaration carries undeclaredDefault: a knobbed nested
     // list without one would reach the planner unresolved, and a default on a bare list would wrap what the schema refuses.
     // The one sibling a probe entry needs to validate: declared branch policies require the flag that enables them.
     const siblings: Partial<Record<(typeof LIST_SECTIONS)[number], Record<string, unknown>>> = {
@@ -137,7 +136,7 @@ describe("section permissions", () => {
   });
 
   test("no endpoint keys a hint on 403/404 - the permission branch never reads hints", () => {
-    // failureFor classifies 403/404 as PermissionDenied before reading `hints`, so a hint there is dead advice; ambiguity on those statuses goes in
+    // failureFor classifies 403/404 as permission-denied before reading `hints`, so a hint there is dead advice; ambiguity on those statuses goes in
     // `denialHint`. HintableStatus misses a hoisted hints object that also carries a permitted key, and sections hoist shared hints, so this sweep
     // is the runtime backstop.
     for (const [key, endpoint] of Object.entries(allEndpoints())) {
@@ -176,26 +175,14 @@ describe("section permissions", () => {
   test("sections declaring the same route agree on its contract", () => {
     // The mock resolves a request to the FIRST matching declaration, so a sibling that diverged (GET /orgs/{org} is declared by two sections, teams
     // and custom_properties) would be validated against another section's contract unnoticed.
-    const byRoute = new Map<string, Array<{ key: string; contract: string }>>();
+    const byRoute = new Map<string, Array<{ key: string; contract: unknown }>>();
     const sectionPermission = new Map(SECTIONS.map((section) => [section.key, section.permission]));
-    // A JSON.stringify replacer ARRAY would filter nested keys (statuses' "200"), so canonicalize recursively.
-    const canonical = (value: unknown): unknown =>
-      Array.isArray(value)
-        ? value.map(canonical)
-        : value !== null && typeof value === "object"
-          ? Object.fromEntries(
-              Object.entries(value)
-                .sort(([a], [b]) => a.localeCompare(b))
-                .map(([k, v]) => [k, canonical(v)]),
-            )
-          : value;
     for (const [key, endpoint] of Object.entries(allEndpoints())) {
       // The WHOLE wire declaration is compared, so a later EndpointDecl field cannot diverge uncovered; only the
       // 404 posture stays out, since it is the SECTION's (denialPosture reads it per section, never per route).
       // The effective permission rides along: two declarations can both omit an override while inheriting different section permissions.
       const { route: _route, section, role: _role, primaryRead: _posture, ...rest } = endpoint;
-      const projected = { ...rest, effective: rest.permission ?? sectionPermission.get(section) };
-      const contract = JSON.stringify(canonical(projected));
+      const contract = { ...rest, effective: rest.permission ?? sectionPermission.get(section) };
       const group = byRoute.get(endpoint.route) ?? [];
       group.push({ key, contract });
       byRoute.set(endpoint.route, group);
@@ -209,7 +196,7 @@ describe("section permissions", () => {
         expect(
           sibling.contract,
           `${sibling.key} and ${first?.key} both declare "${route}" but disagree on its contract; the mock resolves the first match, so they must stay identical`,
-        ).toBe(first?.contract ?? "");
+        ).toEqual(first?.contract);
       }
     }
   });
@@ -242,6 +229,25 @@ describe("grantFor", () => {
   });
 });
 
+/** What is malformed about an endpoint's statuses record, each line tagged, so one sweep reports every problem at once. */
+function statusProblems(tag: string, statuses: EndpointDecl["statuses"]): string[] {
+  const problems: string[] = [];
+  const statusEntries = Object.entries(statuses);
+  if (statusEntries.length === 0) {
+    problems.push(`${tag}: declares no statuses`);
+  }
+  for (const [statusKey, meaning] of statusEntries) {
+    const status = Number(statusKey);
+    if (!Number.isInteger(status) || status < 100 || status >= 600) {
+      problems.push(`${tag}: status "${statusKey}" is not an integer in 100-599`);
+    }
+    if (typeof meaning !== "string" || meaning.length === 0) {
+      problems.push(`${tag}: status ${statusKey} carries no prose meaning`);
+    }
+  }
+  return problems;
+}
+
 describe("section endpoints", () => {
   test("every declared endpoint names at least one status, each an HTTP status with a prose meaning", () => {
     // The route itself is compile-checked against the OpenAPI-derived Route union; the statuses are a plain record, so only this sweep sees them.
@@ -249,30 +255,102 @@ describe("section endpoints", () => {
     for (const module of SECTIONS) {
       for (const [role, endpoint] of Object.entries(module.endpoints)) {
         const tag = `${module.key}.${role} ("${endpoint.route}")`;
-        const statusEntries = Object.entries(endpoint.statuses);
-        if (statusEntries.length === 0) {
-          problems.push(`${tag}: declares no statuses`);
-        }
-        for (const [statusKey, meaning] of statusEntries) {
-          const status = Number(statusKey);
-          if (!Number.isInteger(status) || status < 100 || status >= 600) {
-            problems.push(`${tag}: status "${statusKey}" is not an integer in 100-599`);
-          }
-          if (typeof meaning !== "string" || meaning.length === 0) {
-            problems.push(`${tag}: status ${statusKey} carries no prose meaning`);
-          }
-        }
+        problems.push(...statusProblems(tag, endpoint.statuses));
       }
     }
     expect(problems, `malformed endpoint declaration(s):\n  ${problems.join("\n  ")}`).toEqual([]);
   });
 });
 
+/** One assignment a frozen declaration must refuse: what it would change, and the mutation. */
+type Attempt = [what: string, mutate: () => void];
+
+/** The assignments that would corrupt one endpoint declaration: its slot in the dictionary, its route, a status, and, where declared, a hint, a permission list, and a rejection. */
+function endpointAttempts(
+  section: SectionModule,
+  role: string,
+  endpoint: SectionModule["endpoints"][string],
+): Attempt[] {
+  const tag = `${section.key}.${role}`;
+  const attempts: Attempt[] = [
+    [
+      `${tag} replace`,
+      () => {
+        (section.endpoints as Record<string, unknown>)[role] = {};
+      },
+    ],
+    [
+      `${tag} route`,
+      () => {
+        (endpoint as { route: string }).route = "DELETE /repos/{owner}/{repo}";
+      },
+    ],
+    [
+      `${tag} statuses`,
+      () => {
+        (endpoint.statuses as Record<number, string>)[299] = "hacked";
+      },
+    ],
+  ];
+  if (endpoint.hints !== undefined) {
+    attempts.push([
+      `${tag} hints`,
+      () => {
+        (endpoint.hints as Record<number, string>)[422] = "hacked";
+      },
+    ]);
+  }
+  if (typeof endpoint.permission === "object") {
+    attempts.push([
+      `${tag} permission`,
+      () => {
+        (endpoint.permission as unknown as { repo: string[] }).repo.push("hacked");
+      },
+    ]);
+  }
+  if (endpoint.rejections !== undefined) {
+    attempts.push([
+      `${tag} rejections`,
+      () => {
+        (endpoint.rejections as unknown as object[]).push({});
+      },
+    ]);
+  }
+  return attempts;
+}
+
+/** The assignments that would corrupt one GraphQL operation declaration: an outcome, its kind, and, where declared, its connection path. */
+function graphqlAttempts(tag: string, op: GraphqlDict[string]): Attempt[] {
+  const attempts: Attempt[] = [
+    [
+      `${tag} outcomes`,
+      () => {
+        (op.outcomes as Record<string, string>).ok = "hacked";
+      },
+    ],
+    [
+      `${tag} kind`,
+      () => {
+        (op as { kind: string }).kind = "write";
+      },
+    ],
+  ];
+  if (op.connection !== undefined) {
+    attempts.push([
+      `${tag} connection`,
+      () => {
+        (op.connection as unknown as { path: string[] }).path.push("hacked");
+      },
+    ]);
+  }
+  return attempts;
+}
+
 describe("declarations are frozen at registration", () => {
   test("mutating any registered section's declaration throws, with no view called first", () => {
     // The module, endpoint, and op objects themselves are frozen by no view (the views freeze only the tagged copies they build), so a
     // frozen source here is freezeDeclarations' work alone. ES module test files are strict, so an assignment on a frozen object throws.
-    const attempts: [string, () => void][] = [];
+    const attempts: Attempt[] = [];
     let endpointCount = 0;
     for (const section of SECTIONS) {
       expect(Object.isFrozen(section), `${section.key} module`).toBe(true);
@@ -284,52 +362,8 @@ describe("declarations are frozen at registration", () => {
       ]);
       for (const [role, endpoint] of Object.entries(section.endpoints)) {
         endpointCount++;
-        const tag = `${section.key}.${role}`;
-        expect(Object.isFrozen(endpoint), tag).toBe(true);
-        attempts.push(
-          [
-            `${tag} replace`,
-            () => {
-              (section.endpoints as Record<string, unknown>)[role] = {};
-            },
-          ],
-          [
-            `${tag} route`,
-            () => {
-              (endpoint as { route: string }).route = "DELETE /repos/{owner}/{repo}";
-            },
-          ],
-          [
-            `${tag} statuses`,
-            () => {
-              (endpoint.statuses as Record<number, string>)[299] = "hacked";
-            },
-          ],
-        );
-        if (endpoint.hints !== undefined) {
-          attempts.push([
-            `${tag} hints`,
-            () => {
-              (endpoint.hints as Record<number, string>)[422] = "hacked";
-            },
-          ]);
-        }
-        if (typeof endpoint.permission === "object") {
-          attempts.push([
-            `${tag} permission`,
-            () => {
-              (endpoint.permission as unknown as { repo: string[] }).repo.push("hacked");
-            },
-          ]);
-        }
-        if (endpoint.rejections !== undefined) {
-          attempts.push([
-            `${tag} rejections`,
-            () => {
-              (endpoint.rejections as unknown as object[]).push({});
-            },
-          ]);
-        }
+        expect(Object.isFrozen(endpoint), `${section.key}.${role}`).toBe(true);
+        attempts.push(...endpointAttempts(section, role, endpoint));
       }
       if (section.closedSurface !== undefined) {
         attempts.push([
@@ -342,28 +376,7 @@ describe("declarations are frozen at registration", () => {
       for (const [role, op] of Object.entries(section.graphql ?? {})) {
         const tag = `${section.key}.${role}`;
         expect(Object.isFrozen(op), tag).toBe(true);
-        attempts.push(
-          [
-            `${tag} outcomes`,
-            () => {
-              (op.outcomes as Record<string, string>).ok = "hacked";
-            },
-          ],
-          [
-            `${tag} kind`,
-            () => {
-              (op as { kind: string }).kind = "write";
-            },
-          ],
-        );
-        if (op.connection !== undefined) {
-          attempts.push([
-            `${tag} connection`,
-            () => {
-              (op.connection as unknown as { path: string[] }).path.push("hacked");
-            },
-          ]);
-        }
+        attempts.push(...graphqlAttempts(tag, op));
       }
     }
     expect(attempts.length).toBeGreaterThanOrEqual(SECTIONS.length + endpointCount * 3);
@@ -528,7 +541,8 @@ describe("allGraphqlOps", () => {
   });
 });
 
-describe("typed params (compile-time guards)", () => {
+// call()'s typed params are compile-time guards: tsc judges the @ts-expect-error lines, and nothing here runs.
+{
   const section = {} as SectionMeta;
   const ctx = {} as SectionContext;
   const withName = {
@@ -539,22 +553,18 @@ describe("typed params (compile-time guards)", () => {
     route: "GET /repos/{owner}/{repo}/labels",
     statuses: { 200: "x" },
   } satisfies EndpointDecl;
-
-  test("type guards hold", () => {
-    const neverRuns = false as boolean;
-    if (neverRuns) {
-      // @ts-expect-error - params argument is required for a {name} route
-      void call(ctx, section, withName);
-      // @ts-expect-error - params is required inside opts
-      void call(ctx, section, withName, {});
-      void call(ctx, section, withName, { params: { name: "bug" } });
-      void call(ctx, section, noParams);
-      // @ts-expect-error - a token-less route has no params
-      void call(ctx, section, noParams, { params: { name: "bug" } });
-    }
-    expect(true).toBe(true);
-  });
-});
+  const neverRuns = false as boolean;
+  if (neverRuns) {
+    // @ts-expect-error - params argument is required for a {name} route
+    void call(ctx, section, withName);
+    // @ts-expect-error - params is required inside opts
+    void call(ctx, section, withName, {});
+    void call(ctx, section, withName, { params: { name: "bug" } });
+    void call(ctx, section, noParams);
+    // @ts-expect-error - a token-less route has no params
+    void call(ctx, section, noParams, { params: { name: "bug" } });
+  }
+}
 
 describe("matchesTemplate", () => {
   test.each<[template: string, path: string, matches: boolean]>([
@@ -573,9 +583,12 @@ describe("matchesTemplate", () => {
 
   test("every declared route path matches its own expanded concrete path", () => {
     const ctx: SectionContext = {
-      api: { tryRequest: async () => ({ data: null }), tryGraphql: async () => ({ data: {} }) },
+      api: {
+        tryRequest: async () => ({ data: null }),
+        tryList: async () => ({ data: [] }),
+        tryGraphql: async () => ({ data: {} }),
+      },
       repo: { owner: "octo", name: "repo", slug: "octo/repo" },
-      check: true,
     };
     const mismatches: string[] = [];
     for (const endpoint of Object.values(allEndpoints())) {
@@ -583,7 +596,7 @@ describe("matchesTemplate", () => {
         .map((m) => m[1])
         .filter((t) => t !== "owner" && t !== "repo");
       const params = Object.fromEntries(tokens.map((t) => [t as string, "x"]));
-      const concrete = expand(endpoint, ctx, params);
+      const concrete = expand(endpoint, ctx, params)._unsafeUnwrap();
       if (!matchesTemplate(endpointPath(endpoint.route), concrete)) {
         mismatches.push(
           `${endpoint.section}.${endpoint.role}: expanded path "${concrete}" does not match its own template "${endpointPath(endpoint.route)}"`,
@@ -599,9 +612,12 @@ describe("matchesTemplate", () => {
 
 describe("expand", () => {
   const ctx = (): SectionContext => ({
-    api: { tryRequest: async () => ({ data: null }), tryGraphql: async () => ({ data: {} }) },
+    api: {
+      tryRequest: async () => ({ data: null }),
+      tryList: async () => ({ data: [] }),
+      tryGraphql: async () => ({ data: {} }),
+    },
     repo: { owner: "octo", name: "repo", slug: "octo/repo" },
-    check: true,
   });
 
   test.each<
@@ -610,7 +626,7 @@ describe("expand", () => {
       endpoint: EndpointDecl,
       params: Record<string, string> | undefined,
       query: Record<string, string> | undefined,
-      expected: string | RegExp,
+      expected: string | RegExp | { refused: string },
     ]
   >([
     [
@@ -626,6 +642,23 @@ describe("expand", () => {
       { name: "needs review/100%" },
       undefined,
       "/repos/octo/repo/labels/needs%20review%2F100%25",
+    ],
+    [
+      'a live value of ".." is an error, never a path: a URL resolves the segment away, and the DELETE would land on the repository itself',
+      { route: "DELETE /repos/{owner}/{repo}/labels/{name}", statuses: { 204: "x" } },
+      { name: ".." },
+      undefined,
+      {
+        refused:
+          'DELETE /repos/{owner}/{repo}/labels/{name} cannot be sent for name "..": as a URL path segment "." and ".." resolve to another API route. Rename or remove it on GitHub',
+      },
+    ],
+    [
+      "three dots, and dots beside other characters, are ordinary names",
+      { route: "PATCH /repos/{owner}/{repo}/labels/{name}", statuses: { 200: "x" } },
+      { name: "..." },
+      undefined,
+      "/repos/octo/repo/labels/...",
     ],
     [
       "a missing param throws",
@@ -649,10 +682,16 @@ describe("expand", () => {
       "/repos/octo/repo/milestones?state=all",
     ],
   ])("%s", (_label, endpoint, params, query, expected) => {
-    if (typeof expected === "string") {
-      expect(expand(endpoint, ctx(), params, query)).toBe(expected);
+    const expanded = (): unknown =>
+      params === undefined
+        ? ok(expand(endpoint, ctx(), undefined, query))
+        : expand(endpoint, ctx(), params, query);
+    if (expected instanceof RegExp) {
+      expect(expanded).toThrow(expected);
     } else {
-      expect(() => expand(endpoint, ctx(), params, query)).toThrow(expected);
+      expect(expanded()).toEqual(
+        typeof expected === "string" ? ok(expected) : err(expected.refused),
+      );
     }
   });
 });
@@ -667,10 +706,10 @@ describe("probeAbsent tolerance derivation", () => {
   const ctxWith = (status: number): SectionContext => ({
     api: {
       tryRequest: async () => ({ error: { status, message: "nope", body: "" } }),
+      tryList: async () => ({ error: { status, message: "nope", body: "" } }),
       tryGraphql: async () => ({ error: { status, message: "nope", body: "" } }),
     },
     repo: { owner: "octo", name: "repo", slug: "octo/repo" },
-    check: true,
   });
 
   test("without an explicit tolerate, an undeclared error status is a failure, never an absence", async () => {

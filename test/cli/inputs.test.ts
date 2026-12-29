@@ -52,17 +52,21 @@ beforeAll(async () => {
 });
 
 interface Case {
+  /** The case's name, which is the test's. */
   readonly name: string;
+
   /** The argv after the program name: the subcommand and its flags. */
   readonly argv: readonly string[];
+
   /** The same inputs as the runner would present them. */
   readonly inputs: Inputs;
+
+  /** The GITHUB_* context the parse runs under. */
   readonly env?: ConfigEnv;
-  /**
-   * A flag the subcommand does not expose: commander refuses it before
-   * parseConfig runs, where the action's path refuses the same input by name.
-   */
+
+  /** A flag the subcommand does not expose: commander refuses it before parseConfig runs, where the action's path refuses the same input by name. */
   readonly unknownFlag?: InputName;
+
   /** A value the action accepts and only the CLI refuses, with the line it prints. */
   readonly cliRefuses?: string;
 }
@@ -368,11 +372,10 @@ function base(mode: Mode): Inputs {
   }
 }
 
-/**
- * The snapshot's fleet inputs need the directory form: they unset the base's
- * snapshot-file (an empty value reads as unset) and name a snapshot-dir.
- */
+/** The snapshot's fleet inputs in the directory form: an empty snapshot-file unsets the base's (an empty value reads as unset) beside a snapshot-dir. */
 const SNAPSHOT_FLEET: Inputs = { "snapshot-file": "", "snapshot-dir": "snaps", repos: "*" };
+
+/** The snapshot inputs that need the fleet form beside them. */
 const SNAPSHOT_FLEET_INPUTS = new Set<InputName>([
   "snapshot-dir",
   "repos",
@@ -467,7 +470,7 @@ describe("the per-mode flag split", () => {
       kept: (cfg) =>
         cfg.kind === "multi"
           ? parseReposInput(cfg.reposInput)
-              .map((r) => r.slugs)
+              .map((parsed) => parsed.repos.map((repo) => repo.slug))
               .unwrapOr([])
           : [],
       env: { GITHUB_REPOSITORY: "o/admin" },
@@ -485,7 +488,8 @@ describe("the per-mode flag split", () => {
     exclude: {
       argv: discovery,
       pair: ["x/*", "tmp-*"],
-      kept: (cfg) => (cfg.kind === "multi" ? cfg.discoveryFilters.exclude : []),
+      kept: (cfg) =>
+        cfg.kind === "multi" ? cfg.discoveryFilters.exclude.map((e) => e.pattern) : [],
     },
     topics: {
       argv: discovery,
@@ -499,6 +503,56 @@ describe("the per-mode flag split", () => {
     },
   };
 
+  /** The base argv of the first subcommand exposing `name`. */
+  function subcommandExposing(name: InputName): string[] {
+    if (inputsForMode("check").includes(name) || name === "token") {
+      return check;
+    }
+    if (inputsForMode("render").includes(name)) {
+      return ["render"];
+    }
+    return ["snapshot", "--token", "ghp"];
+  }
+
+  /** That argv minus every `--name value` pair, so a test's own repeats are the flag's only occurrences. */
+  function argvWithout(name: InputName): string[] {
+    const base = subcommandExposing(name);
+    return base.filter((argument, index) => {
+      const value = index > 0 && base[index - 1] === `--${name}`;
+      return argument !== `--${name}` && !value;
+    });
+  }
+
+  /** A single-value flag given twice is refused by commander, naming the flag and the second value. */
+  async function expectRepeatRefused(name: InputName): Promise<void> {
+    // Long values: a token value is masked, and a one-letter mask would eat the message.
+    const actual = await throughArgv(
+      [...argvWithout(name), `--${name}`, "first-value", `--${name}`, "second-value"],
+      {},
+    );
+    // The token's echoed value is masked (registered before the parse); the rest print as given.
+    const echoed = name === "token" ? "***" : "second-value";
+    expect(actual.code, name).toBe(1);
+    expect(actual.stderr, name).toBe(
+      `error: option '--${name} <value>' argument '${echoed}' is invalid. --${name} takes one value and was given more than once\n`,
+    );
+  }
+
+  /** A list flag given twice reaches the parsed config with both values, in order. */
+  async function expectRepeatKept(name: InputName, repeated: Repeated): Promise<void> {
+    const [first, second] = repeated.pair;
+    const actual = await throughArgv(
+      [...repeated.argv, `--${name}`, first, `--${name}`, second],
+      repeated.env ?? {},
+    );
+    expect(actual.stderr, name).toBe("");
+    expect(actual.parsed, name).toBeDefined();
+    expect(actual.parsed === undefined ? [] : repeated.kept(actual.parsed), name).toEqual([
+      first,
+      second,
+    ]);
+  }
+
   test("a repeated flag accumulates exactly for the inputs declared list, and is refused for the rest", async () => {
     const exposed = new Set(exposedInputs());
     for (const name of Object.keys(REPEATED) as InputName[]) {
@@ -507,46 +561,14 @@ describe("the per-mode flag split", () => {
       // The record and the declaration agree on which inputs are lists.
       expect(repeated !== "single", `${name} declares list: ${decl.list}`).toBe(decl.list === true);
       expect(isList(name), name).toBe(decl.list === true);
+      if (repeated === "single" && !exposed.has(name)) {
+        continue; // the mode is the subcommand; an unsupported input has no flag
+      }
       if (repeated === "single") {
-        if (!exposed.has(name)) {
-          continue; // the mode is the subcommand; an unsupported input has no flag
-        }
-        // The base argv of the first subcommand exposing the flag, minus this flag, so the two
-        // repeats below are its only occurrences.
-        const base =
-          inputsForMode("check").includes(name) || name === "token"
-            ? check
-            : inputsForMode("render").includes(name)
-              ? ["render"]
-              : ["snapshot", "--token", "ghp"];
-        const flag = base.filter((argument, index) => {
-          const value = index > 0 && base[index - 1] === `--${name}`;
-          return argument !== `--${name}` && !value;
-        });
-        // Long values: a token value is masked, and a one-letter mask would eat the message.
-        const actual = await throughArgv(
-          [...flag, `--${name}`, "first-value", `--${name}`, "second-value"],
-          {},
-        );
-        // The token's echoed value is masked (registered before the parse); the rest print as given.
-        const echoed = name === "token" ? "***" : "second-value";
-        expect(actual.code, name).toBe(1);
-        expect(actual.stderr, name).toBe(
-          `error: option '--${name} <value>' argument '${echoed}' is invalid. --${name} takes one value and was given more than once\n`,
-        );
+        await expectRepeatRefused(name);
         continue;
       }
-      const [first, second] = repeated.pair;
-      const actual = await throughArgv(
-        [...repeated.argv, `--${name}`, first, `--${name}`, second],
-        repeated.env ?? {},
-      );
-      expect(actual.stderr, name).toBe("");
-      expect(actual.parsed, name).toBeDefined();
-      expect(actual.parsed === undefined ? [] : repeated.kept(actual.parsed), name).toEqual([
-        first,
-        second,
-      ]);
+      await expectRepeatKept(name, repeated);
     }
   });
 
@@ -633,34 +655,21 @@ describe("the help text", () => {
   });
 
   test("the repository flag's help names the terminal's requirement, not the runner's default", () => {
-    const runnerDefault = "Defaults to the current repository";
-    const escapeClause = "unless repos or repos-dir is set";
-    for (const subcommand of [modeSubcommand("check"), INIT_SUBCOMMAND]) {
-      const description = inputDescription("repository", subcommand);
-      expect(description).toStartWith(INPUT_DECLS.repository.description.split(".")[0] ?? "");
-      expect(description).not.toContain(runnerDefault);
-      expect(description).toContain("Required");
-      expect(description).toContain("GITHUB_REPOSITORY supplies it");
-      // The escape clause holds only where the multi-repo flags exist: init has none.
-      expect(description.includes(escapeClause)).toBe(subcommand.flags.has("repos"));
-    }
-  });
-
-  test("init's sections flag keeps the declaration's first sentence and drops the mode restriction", () => {
-    const declared = INPUT_DECLS.sections.description;
-    // The declaration's first sentence is the allowlist itself; the clause after it names the modes init never runs.
-    expect(inputDescription("sections", INIT_SUBCOMMAND)).toBe(
-      declared.slice(0, declared.indexOf(". ") + 1),
+    // The escape clause holds only where the multi-repo flags exist: init has none.
+    expect(inputDescription("repository", modeSubcommand("check"))).toBe(
+      "The owner/name repository to run against, required unless repos or repos-dir is set (inside GitHub Actions, GITHUB_REPOSITORY supplies it).",
     );
-    expect(inputDescription("sections", modeSubcommand("check"))).toBe(declared);
+    expect(inputDescription("repository", INIT_SUBCOMMAND)).toBe(
+      "The owner/name repository to run against, required (inside GitHub Actions, GITHUB_REPOSITORY supplies it).",
+    );
   });
 
   test("the private-report flag's help offers exactly the channels the CLI accepts", () => {
     // parseConfig refuses the artifact channel for a face without an upload, so its value leaves the list and the other channels stay.
     const accepted = PRIVATE_REPORT_CHANNELS.filter((channel) => channel !== "artifact");
     const check = inputDescription("private-report", modeSubcommand("check"));
-    const opening = check.slice(0, check.indexOf(". ") + 1);
-    // Every word of the opening sentence besides its connectives is a channel name, so a stray channel cannot hide in it.
+    const opening = check.slice(0, check.indexOf(":"));
+    // Every word of the channel list besides its connectives is a channel name, so a stray channel cannot hide in it.
     const named = opening
       .replace(/[.,()]/g, " ")
       .split(/\s+/)
@@ -680,8 +689,8 @@ describe("the help text", () => {
     expect(() => declared("repository", "a sentence the declaration never had")).toThrow(
       /^BUG: the repository input's description no longer says "a sentence the declaration never had"/,
     );
-    expect(declared("repository", "Target repository (owner/name).")).toBe(
-      "Target repository (owner/name).",
+    expect(declared("repository", "The owner/name repository to run against")).toBe(
+      "The owner/name repository to run against",
     );
   });
 });

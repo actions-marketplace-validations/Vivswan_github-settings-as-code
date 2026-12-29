@@ -1,12 +1,12 @@
-/** The REST endpoint dictionary both index.ts and graphql-rules.ts derive their plan context type from. */
+/**
+ * The `branches:` REST endpoint dictionary, apart from index.ts because graphql-ops.ts derives its plan context from
+ * it too, and the one definitive rejection the section declares: a protection call on a missing branch, whose body
+ * no denial spells.
+ */
 
 import type { DefinitiveRejection, EndpointDecl } from "../contract/endpoints.js";
 
-/**
- * GitHub's one body for a protection endpoint on a branch that does not exist. A denied request never
- * spells it (a fine-grained read is "Not Found", a write "Resource not accessible ..."), so the match is
- * definitive wherever it lands: the PUT (this declaration) and the advisory probe (index.ts).
- */
+/** GitHub's one body for a protection call on a missing branch; no denial spells it (a fine-grained read says "Not Found", a write "Resource not accessible"), so the match is definitive at the PUT here and at index.ts's advisory probe. */
 export const MISSING_BRANCH: DefinitiveRejection = {
   status: 404,
   message: "Branch not found",
@@ -14,6 +14,7 @@ export const MISSING_BRANCH: DefinitiveRejection = {
     "the declared branch does not exist on the repo, so its protection cannot be applied; create the branch, or remove it from the settings file",
 };
 
+/** The REST endpoint dictionary both index.ts and graphql-ops.ts derive their plan context type from. */
 export const ENDPOINTS = {
   // A fine-grained 404 reads as "unprotected", so a denied token surfaces on the first write, not here.
   getProtection: {
@@ -26,12 +27,13 @@ export const ENDPOINTS = {
     statuses: { 200: "protection replaced" },
     // Reached for a missing branch only when the advisory probe below was denied.
     rejections: [MISSING_BRANCH],
+    // A malformed shape is refused when the file is parsed, so the hint names causes the parser does not refuse.
     hints: {
       422:
-        'Usually a sub-object is missing a required half: "required_status_checks" needs both ' +
-        '"strict" and "contexts", "required_pull_request_reviews" values must fit their ' +
-        'documented shapes, and "restrictions" needs "users" and "teams" lists (or declare the ' +
-        "whole key as null)",
+        "Usually one of the causes the settings file's own checks do not refuse: users or teams " +
+        'under "restrictions" or "dismissal_restrictions" on a repository a personal account ' +
+        "owns, more than 100 actors across the actor lists, or " +
+        '"required_linear_history" where the repository allows neither squash nor rebase merging',
     },
   },
   removeProtection: {

@@ -12,13 +12,13 @@
  * test/scripts/check-compat-markers.test.ts.
  */
 
-import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { must } from "./lib/command.js";
+import { runMain } from "./lib/entry.js";
 
-/** Built output, dependencies, release-please's changelog (it quotes PR titles, so a removal PR's title would
- * outlive the marker it deleted), and the two files that spell the syntax to define and test it.
- * A trailing slash skips a directory; anything else is one exact path. */
+/** A trailing slash skips a directory, anything else one exact path; CHANGELOG.md quotes PR titles, so a removal PR's title would outlive the marker it deleted, and the last two spell the syntax to define and test it. */
 const SKIPPED_PATHS = [
   "lib/",
   "node_modules/",
@@ -31,14 +31,22 @@ function skipped(path: string): boolean {
   return SKIPPED_PATHS.some((skip) => (skip.endsWith("/") ? path.startsWith(skip) : path === skip));
 }
 
+/** Every candidate on a line, well-formed or not, so a malformed marker is reported rather than missed. */
 const OCCURRENCE = /COMPAT\(/g;
+
+/** The major as digits only, so a marker cannot dodge the gate by leaving it out. */
 const MARKER = /^COMPAT\(v(0|[1-9]\d*)\):(.*)$/;
+
 /** The placeholder inside an inline-code span: a backtick before it (checked at the call) and one after it. */
 const PLACEHOLDER = /^COMPAT\(vN\)[^`]*`/;
-// A description ends at its block comment's closer; in a line comment or Markdown prose it runs to the end of the
-// line. A `#` or `//` before the marker is not an opener: "/* See #123. COMPAT(v3): */" sits in the block comment.
+
+// A description ends at its block comment's closer, else at the end of the line; a `#` or `//` before the marker is no opener, so "/* See #123. COMPAT(v3): */" sits in the block comment.
 const BLOCK_OPENER = /\/\*|<!--/g;
+
+/** The closer of each BLOCK_OPENER alternative. */
 const CLOSER_OF: Readonly<Record<string, string>> = { "/*": "*/", "<!--": "-->" };
+
+/** Quoted in every malformed-marker failure. */
 export const SYNTAX = "COMPAT(v<major>): <what stays working and what to delete>";
 
 export interface Marker {
@@ -61,7 +69,7 @@ export interface Scan {
 
 /** Every `COMPAT(` occurrence in `text` is a marker, the Markdown placeholder in inline code, or malformed. An occurrence runs to
  * the next one on its line, and its description ends where its comment does. */
-export function scanText(path: string, text: string): Scan {
+function scanText(path: string, text: string): Scan {
   const scan: Scan = { markers: [], malformed: [] };
   const markdown = path.endsWith(".md");
   text.split("\n").forEach((content, index) => {
@@ -99,13 +107,12 @@ function descriptionOf(body: string, before: string): string {
  * Symlinks are dropped: AGENTS.md is reached through three of them, and a marker is reported once. A tracked file
  * deleted from the working tree has nothing to scan; any other reason a listed path cannot be inspected is an error,
  * never a shorter scan. */
-export function listFiles(cwd: string): string[] {
-  return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+function listFiles(cwd: string): string[] {
+  return must(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
     cwd,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
+    stderr: "log-and-capture",
   })
-    .split("\0")
+    .stdout.split("\0")
     .filter((path) => path !== "" && !skipped(path))
     .filter((path) => {
       try {
@@ -119,7 +126,7 @@ export function listFiles(cwd: string): string[] {
     });
 }
 
-export function scanTree(cwd: string): Scan {
+function scanTree(cwd: string): Scan {
   const scan: Scan = { markers: [], malformed: [] };
   for (const path of listFiles(cwd)) {
     const found = scanText(path, readFileSync(join(cwd, path), "utf8"));
@@ -142,7 +149,9 @@ function packageVersion(cwd: string): { version: string; major: number } {
 }
 
 export interface CheckOptions {
+  /** The repository root, where package.json and the git tree are read. */
   cwd: string;
+
   /** The major a release cuts; defaults to package.json's. Never below it: a release never targets an older major. */
   targetMajor?: number;
 }
@@ -215,36 +224,33 @@ function renderTable(
 }
 
 function parseTargetMajor(argv: string[]): number | undefined {
-  const [flag, value, ...rest] = argv;
-  if (flag === undefined) {
+  const usage = `usage: check-compat-markers.ts [--target-major <major>]; got ${JSON.stringify(argv)}`;
+  let majors: string[];
+  try {
+    const options = { "target-major": { type: "string", multiple: true } } as const;
+    majors = parseArgs({ args: argv, options }).values["target-major"] ?? [];
+  } catch {
+    // parseArgs throws on an unknown flag, a positional, or a flag without its value.
+    throw new Error(usage);
+  }
+  if (majors.length === 0) {
     return undefined;
   }
-  if (
-    flag !== "--target-major" ||
-    value === undefined ||
-    !/^(0|[1-9]\d*)$/.test(value) ||
-    rest.length > 0
-  ) {
-    throw new Error(
-      `usage: check-compat-markers.ts [--target-major <major>]; got ${JSON.stringify(argv)}`,
-    );
+  const [major] = majors;
+  if (major === undefined || majors.length > 1 || !/^(0|[1-9]\d*)$/.test(major)) {
+    throw new Error(usage);
   }
-  return Number(value);
+  return Number(major);
 }
 
 if (import.meta.main) {
-  try {
+  await runMain("check-compat-markers", () => {
     const result = checkCompatMarkers({
       cwd: process.cwd(),
       targetMajor: parseTargetMajor(process.argv.slice(2)),
     });
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
-    process.exitCode = result.code;
-  } catch (error) {
-    console.error(
-      `check-compat-markers: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    process.exitCode = 1;
-  }
+    return result.code;
+  });
 }

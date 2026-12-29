@@ -2,17 +2,18 @@
 
 import { err, ok, type Result } from "neverthrow";
 import { z } from "zod";
-import { nonPlainKind } from "../plain-data.js";
+import { isPlainObject, nonPlainReason, type ProvedPlain } from "../plain-data.js";
 import type { ProblemOf } from "../problem.js";
 import { LIST_SECTIONS, type ListSection, SECTION_KEYS, type SettingsFile } from "../schema.js";
 import {
-  checksReportingBesideFailures,
   type DeclaredIssue,
   type DeclaredSecretValue,
-} from "../sections/contract/module.js";
+  declaredEntries,
+} from "../sections/contract/declared.js";
 import { listLayering, sectionModule, sectionShape } from "../sections/registry.js";
-import { valueAt } from "../sections/shared/list-section.js";
+import { valueAt } from "../sections/shared/list/write.js";
 import { agree, countNoun } from "../text.js";
+import type { UndeclaredPolicyList } from "../types.js";
 import { type SettingsSource, validateSecretRef } from "./secret-refs.js";
 
 const LIST_KEYS: ReadonlySet<string> = new Set(LIST_SECTIONS);
@@ -77,6 +78,55 @@ function legalOfType(expected: string | undefined): string {
   }
 }
 
+/** The judgment one walk applies at every node, and what it does with a YAML alias cycle. */
+interface Judgment {
+  readonly offence: (value: unknown, at: "item" | "field") => string | null;
+  readonly cycles: "refuse" | "pass";
+}
+
+/** The objects one walk has entered: `ancestors` the current descent, `walked` every node, so a shared alias is walked once. */
+interface Visited {
+  readonly ancestors: Set<object>;
+  readonly walked: WeakSet<object>;
+}
+
+function offendingBelow(
+  value: unknown,
+  path: string,
+  at: "item" | "field",
+  judgment: Judgment,
+  visited: Visited,
+): string | null {
+  const own = judgment.offence(value, at);
+  if (own !== null) {
+    return `${path} ${own}`;
+  }
+  if (value === null || typeof value !== "object") {
+    return null;
+  }
+  if (judgment.cycles === "refuse" && visited.ancestors.has(value)) {
+    return `${path} refers back to one of its own containers (a YAML alias cycle), which JSON cannot carry; spell the value out instead`;
+  }
+  if (visited.walked.has(value)) {
+    return null;
+  }
+
+  visited.walked.add(value);
+  visited.ancestors.add(value);
+  // Array.from, not map: map skips a hole.
+  const children: [string, unknown, "item" | "field"][] = Array.isArray(value)
+    ? Array.from(value, (entry, index) => [`${path}[${index}]`, entry, "item"])
+    : Object.entries(value).map(([key, entry]) => [`${path}.${key}`, entry, "field"]);
+  for (const [childPath, child, childAt] of children) {
+    const hit = offendingBelow(child, childPath, childAt, judgment, visited);
+    if (hit !== null) {
+      return hit;
+    }
+  }
+  visited.ancestors.delete(value);
+  return null;
+}
+
 /**
  * One walk over a section's value for what no shape can judge, so a new mapping or passthrough field needs no guard
  * of its own; `offence` names the problem at a node. A YAML alias to an ancestor is a cycle JSON cannot carry:
@@ -88,83 +138,21 @@ function findOffending(
   path: string,
   offence: (value: unknown, at: "item" | "field") => string | null,
   cycles: "refuse" | "pass",
-  at: "item" | "field" = "field",
-  ancestors: Set<object> = new Set(),
-  walked: WeakSet<object> = new WeakSet(),
 ): string | null {
-  const own = offence(value, at);
-  if (own !== null) {
-    return `${path} ${own}`;
-  }
-  if (value === null || typeof value !== "object") {
-    return null;
-  }
-  if (cycles === "refuse" && ancestors.has(value)) {
-    return `${path} refers back to one of its own containers (a YAML alias cycle), which JSON cannot carry; spell the value out instead`;
-  }
-  if (walked.has(value)) {
-    return null;
-  }
-  walked.add(value);
-  ancestors.add(value);
-  // Array.from, not map: map skips a hole.
-  const children: [string, unknown, "item" | "field"][] = Array.isArray(value)
-    ? Array.from(value, (entry, index) => [`${path}[${index}]`, entry, "item"])
-    : Object.entries(value).map(([key, entry]) => [`${path}.${key}`, entry, "field"]);
-  for (const [childPath, child, childAt] of children) {
-    const hit = findOffending(child, childPath, offence, cycles, childAt, ancestors, walked);
-    if (hit !== null) {
-      return hit;
-    }
-  }
-  ancestors.delete(value);
-  return null;
+  const visited: Visited = { ancestors: new Set(), walked: new WeakSet() };
+  return offendingBelow(value, path, "field", { offence, cycles }, visited);
 }
 
 /**
- * What the payload proof (contract/plan.ts plainData) would throw on mid-run, judged at one node: a YAML-tagged value
- * (a Date, Set, or Uint8Array from !!timestamp, !!set, !!binary, which a zod object schema accepts as an empty
- * mapping), and what only a library caller's document can hold. An undefined list item becomes null in JSON; an
- * undefined field is dropped, so it passes.
+ * What the payload proof (contract/plan.ts plainData) would throw on mid-run, refused at one node in the words of
+ * the fix: a YAML-tagged value (a Date, Set, or Uint8Array from !!timestamp, !!set, !!binary, which a zod object
+ * schema accepts as an empty mapping), and what only a library caller's document can hold.
  */
 function nonPlainOffence(value: unknown, at: "item" | "field"): string | null {
-  const refuse = (what: string): string =>
-    `is not plain YAML data (${what}); replace it with a plain value`;
-  if (value === undefined) {
-    return at === "item" ? refuse("an undefined list item, which JSON would turn into null") : null;
-  }
-  if (value === null) {
-    return null;
-  }
-  switch (typeof value) {
-    case "string":
-    case "number":
-    case "boolean":
-      return null;
-    case "object":
-      break;
-    default:
-      return refuse(nonPlainKind(value));
-  }
-  if (Object.getOwnPropertySymbols(value).length > 0) {
-    return refuse("a mapping with a symbol-keyed property, which JSON drops");
-  }
-  if (Array.isArray(value)) {
-    if (Object.getPrototypeOf(value) !== Array.prototype) {
-      return refuse("a list of a subclass, which JSON serializes as a plain list");
-    }
-    // Indices from the length, not value.keys(): a named property may shadow the method.
-    const indices = new Set(Array.from({ length: value.length }, (_, index) => String(index)));
-    if (Object.getOwnPropertyNames(value).some((n) => n !== "length" && !indices.has(n))) {
-      return refuse("a list carrying named properties, which JSON drops");
-    }
-    if (Object.keys(value).length !== value.length) {
-      return refuse("a list with a hole (which JSON renders as null) or a non-enumerable item");
-    }
-    return null;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null ? null : refuse(nonPlainKind(value));
+  const reason = nonPlainReason(value, at);
+  return reason === null
+    ? null
+    : `is not plain YAML data (${reason}); replace it with a plain value`;
 }
 
 /**
@@ -182,17 +170,88 @@ function parsedOffence(value: unknown, at: "item" | "field"): string | null {
   return nonPlainOffence(value, at) ?? nonFiniteOffence(value);
 }
 
+/** zod's issues as the file's problems, five at most, a null the shape refused reworded to the values that exist. */
+function shapeProblems(key: string, declared: unknown, issues: z.ZodError["issues"]): string[] {
+  const problems: string[] = [];
+  for (const issue of issues.slice(0, 5)) {
+    const path = z.core.toDotPath([key, ...issue.path]);
+    // A null the shape refused is the author saying "empty" where GitHub has no empty state: name the values that
+    // exist. A shape's own diagnostic (a custom issue) already names the fix, unless it supplies the legal values itself.
+    if (valueAt(declared, issue.path) === null && rewritesForNull(issue as NullIssue)) {
+      problems.push(`${path} has no empty state; write ${legalValues(issue as NullIssue)}`);
+      continue;
+    }
+    problems.push(`${path}: ${issue.message}`);
+  }
+
+  if (issues.length > 5) {
+    // A silently truncated list costs one fix-and-rerun cycle per hidden offender.
+    problems.push(
+      `${key}: ...and ${countNoun(issues.length - 5, "more issue", "more issues")} in this section`,
+    );
+  }
+  return problems;
+}
+
+/** One declared section judged: zod's output when every file-only check passed, else every problem they found. */
+function sectionProblems(
+  key: (typeof SECTION_KEYS)[number],
+  declared: unknown,
+  secretSource: SettingsSource,
+): Result<unknown, string[]> {
+  const shape = sectionShape(key);
+  // A null section is a value only where the section has an off state (Pages, interaction limits); elsewhere it
+  // declares nothing and the layered fold would write it as such, so it is refused before any shape parse.
+  if (declared === null && !shape.safeParse(null).success) {
+    return err([
+      `${key}: null has no meaning; remove the section or declare its ${LIST_KEYS.has(key) ? "entries" : "fields"}`,
+    ]);
+  }
+
+  // Before the shape parse: zod would accept the tagged value as an empty mapping and never report it.
+  const nonPlain = findOffending(declared, key, nonPlainOffence, "pass");
+  if (nonPlain !== null) {
+    return err([nonPlain]);
+  }
+
+  const parsed = shape.safeParse(declared);
+  if (!parsed.success) {
+    return err(shapeProblems(key, declared, parsed.error.issues));
+  }
+
+  const unplain = findOffending(parsed.data, key, parsedOffence, "refuse");
+  if (unplain !== null) {
+    return err([unplain]);
+  }
+
+  const problems: string[] = [];
+  if (isListSection(key)) {
+    problems.push(...closedSurfaceProblems(key, declaredEntries(parsed.data as ParsedList)));
+  }
+  problems.push(
+    ...fileOnlyProblems(key, parsed.data),
+    ...secretReferenceProblems(key, parsed.data, secretSource),
+  );
+  if (problems.length > 0) {
+    return err(problems);
+  }
+
+  return ok(parsed.data);
+}
+
 /**
- * The result is zod's output (fresh plain objects at every node the shape describes), never the caller's document.
- * Every file-only check runs here: the plainness walks, the shape, the closed surface, the section's own validate
- * hook, and the secret-reference check under the document's provenance, so a settings-file mistake fails the run
- * before the preflight barrier and the first write, in every mode and in a section the `sections` input excludes.
+ * The result is zod's output (fresh plain objects at every node the shape describes), never the caller's document,
+ * branded ProvedPlain: this is the one place the plainness proof is minted, and the one place a document is walked
+ * for it. Every file-only check runs here: the plainness walks, the shape, the closed surface, the section's own
+ * validate hook, and the secret-reference check under the document's provenance, so a settings-file mistake fails
+ * the run before the preflight barrier and the first write, in every mode and in a section the `sections` input
+ * excludes.
  */
 export function validateSectionShapes(
   settings: Record<string, unknown>,
   sourceLabel: string,
   secretSource: SettingsSource = "operator",
-): Result<SettingsFile, ProblemOf<"settings-malformed-sections">> {
+): Result<ProvedPlain<SettingsFile>, ProblemOf<"settings-malformed-sections">> {
   const problems: string[] = [];
   const parsedSections: Record<string, unknown> = {};
   for (const key of SECTION_KEYS) {
@@ -200,57 +259,18 @@ export function validateSectionShapes(
     if (declared === undefined) {
       continue;
     }
-    const shape = sectionShape(key);
-    // A null section is a value only where the section has an off state (Pages, interaction limits); elsewhere it
-    // declares nothing and the layered fold would write it as such, so it is refused before any shape parse.
-    if (declared === null && !shape.safeParse(null).success) {
-      problems.push(
-        `${key}: null has no meaning; remove the section or declare its ${LIST_KEYS.has(key) ? "entries" : "fields"}`,
-      );
+
+    const judged = sectionProblems(key, declared, secretSource);
+    if (judged.isErr()) {
+      problems.push(...judged.error);
       continue;
     }
-    // Before the shape parse: zod would accept the tagged value as an empty mapping and never report it.
-    const nonPlain = findOffending(declared, key, nonPlainOffence, "pass");
-    if (nonPlain !== null) {
-      problems.push(nonPlain);
-      continue;
-    }
-    // The section may compose a rule onto its loosened shape; loosen() itself covers every check beneath.
-    const parsed = checksReportingBesideFailures(shape).safeParse(declared);
-    if (!parsed.success) {
-      const issues = parsed.error.issues;
-      for (const issue of issues.slice(0, 5)) {
-        const path = z.core.toDotPath([key, ...issue.path]);
-        // A null the shape refused is the author saying "empty" where GitHub has no empty state: name the values that
-        // exist. A shape's own diagnostic (a custom issue) already names the fix, unless it supplies the legal values itself.
-        if (valueAt(declared, issue.path) === null && rewritesForNull(issue as NullIssue)) {
-          problems.push(`${path} has no empty state; write ${legalValues(issue as NullIssue)}`);
-          continue;
-        }
-        problems.push(`${path}: ${issue.message}`);
-      }
-      if (issues.length > 5) {
-        // A silently truncated list costs one fix-and-rerun cycle per hidden offender.
-        problems.push(
-          `${key}: ...and ${countNoun(issues.length - 5, "more issue", "more issues")} in this section`,
-        );
-      }
-      continue;
-    }
-    const unplain = findOffending(parsed.data, key, parsedOffence, "refuse");
-    if (unplain !== null) {
-      problems.push(unplain);
-      continue;
-    }
-    problems.push(
-      ...closedSurfaceProblems(key, parsed.data),
-      ...fileOnlyProblems(key, parsed.data),
-      ...secretReferenceProblems(key, parsed.data, secretSource),
-    );
-    parsedSections[key] = parsed.data;
+    parsedSections[key] = judged.value;
   }
+
   if (problems.length === 0) {
-    return ok(parsedSections as SettingsFile);
+    // The brand's one cast: every section above passed both plainness walks.
+    return ok(parsedSections as ProvedPlain<SettingsFile>);
   }
   return err({ code: "settings-malformed-sections", source: sourceLabel, issues: problems });
 }
@@ -288,30 +308,24 @@ function secretReferenceProblems(
   return problems;
 }
 
+/** A list section's zod output: the shape admits the bare list and the `{entries}` wrapper, so the parse left one of them. */
+type ParsedList = readonly unknown[] | UndeclaredPolicyList<unknown>;
+
 /**
- * Only the entries are checked here, in either form; the wrapper's own keys are the section shape's strictObject to
- * judge. An entry is named by its path as every other issue spells one (`collaborators[2]`, `.entries[2]` under a
- * wrapper), a bracket always holding an index; its identity rides in the text (`(username "octocat")`), so an
- * all-digit identity is never read as an index.
+ * Only the entries are checked here; the wrapper's own keys are the section shape's strictObject to judge. An entry
+ * is named by its path as every other issue spells one (`collaborators[2]`, `.entries[2]` under a wrapper), a bracket
+ * always holding an index; its identity rides in the text (`(username "octocat")`), so an all-digit identity is never
+ * read as an index.
  */
-function closedSurfaceProblems(key: (typeof SECTION_KEYS)[number], declared: unknown): string[] {
+function closedSurfaceProblems(
+  key: ListSection,
+  { entries, path }: ReturnType<typeof declaredEntries<unknown>>,
+): string[] {
   // The registry's generic view erases the per-section entry typing, so the declaration is re-widened here.
   const closed = sectionModule(key).closedSurface as
     | { known: Readonly<Record<string, true>>; consequence: string }
     | undefined;
-  if (closed === undefined || !isListSection(key)) {
-    return [];
-  }
-  const wrapped =
-    typeof declared === "object" &&
-    declared !== null &&
-    Array.isArray((declared as Record<string, unknown>).entries);
-  const entries = Array.isArray(declared)
-    ? declared
-    : wrapped
-      ? ((declared as Record<string, unknown>).entries as unknown[])
-      : null;
-  if (entries === null) {
+  if (closed === undefined) {
     return [];
   }
   const { keyField } = listLayering(key);
@@ -319,19 +333,18 @@ function closedSurfaceProblems(key: (typeof SECTION_KEYS)[number], declared: unk
   const known = new Set<string>(knownKeys);
   const problems: string[] = [];
   entries.forEach((entry, index) => {
-    if (typeof entry !== "object" || entry === null) {
+    if (!isPlainObject(entry)) {
       return;
     }
-    const record = entry as Record<string, unknown>;
-    const unknown = Object.keys(record).filter((k) => !known.has(k));
+    const unknown = Object.keys(entry).filter((k) => !known.has(k));
     if (unknown.length === 0) {
       return;
     }
     const list = unknown.map((k) => `"${k}"`).join(", ");
     // The shape parse passed, so the entry carries its key field in the form the schema admits.
-    const named = `(${keyField} ${JSON.stringify(record[keyField])})`;
+    const named = `(${keyField} ${JSON.stringify(entry[keyField])})`;
     problems.push(
-      `${key}${wrapped ? ".entries" : ""}[${index}] ${named}: declares ${list}, which this section does not recognize (known keys: ${knownKeys.join(", ")}) - ${closed.consequence}. Fix the key name, or remove it`,
+      `${key}${path}[${index}] ${named}: declares ${list}, which this section does not recognize (known keys: ${knownKeys.join(", ")}) - ${closed.consequence}. Fix the key name, or remove it`,
     );
   });
   if (problems.length > 5) {

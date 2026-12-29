@@ -5,18 +5,21 @@
 
 import { describe, expect, test } from "bun:test";
 import { subsetDiff } from "../../../src/engine/diff.js";
+import { RuleNode } from "../../../src/sections/branches/graphql-ops.js";
 import {
   bypassActorStrings,
   classicViewOfRule,
-  RuleNode,
-} from "../../../src/sections/branches/graphql-rules.js";
+} from "../../../src/sections/branches/graphql-reads.js";
 import { flattenProtection } from "../../../src/sections/branches/index.js";
 import { flattenEnvironment } from "../../../src/sections/environments/index.js";
 import { SECTIONS } from "../../../src/sections/registry.js";
 import { DEFAULT_ROLE, roleForPermission } from "../../../src/sections/shared/roles.js";
 import { TEAM_REPOSITORY_MEDIA_TYPE, teamsMockHandlers } from "../../sections/teams/mock.js";
-import { genScenario } from "../generators.js";
-import { Rng } from "../prng.js";
+import orgFixture from "../fixtures/org.json" with { type: "json" };
+import repoFixture from "../fixtures/repo.json" with { type: "json" };
+import { Rng } from "../generators/prng.js";
+import { forEachSeed, seedsBelow } from "../generators/seed-property.js";
+import { genScenario } from "../generators/single-scenario.js";
 import { handlerTestContext } from "./handler-test-ctx.js";
 import { decodeNodeId, mintAppNodeId, mintNodeId } from "./node-id.js";
 import {
@@ -31,6 +34,7 @@ import {
   environmentFromPut,
   invitationFromPut,
   LIST_MOCKS,
+  type LiveState,
   type MockState,
   normalizePinnedSeed,
   protectionFromPut,
@@ -40,15 +44,21 @@ import {
 } from "./state.js";
 
 describe("buildState overlay semantics", () => {
-  test("undefined LiveState uses fixture defaults and empty lists", () => {
+  test("an undefined LiveState is the fixture repo and org passed through whole, the repo id re-stamped, no labels or rulesets, no pages", () => {
     const state = buildState(undefined, "org");
-    expect(state.repo.name).toBe("e2e-repo");
-    expect(state.repo.full_name).toBe("e2e-owner/e2e-repo");
-    expect(state.labels).toEqual([]);
-    expect(state.rulesets).toEqual([]);
-    expect(state.pages).toBeNull();
-    expect(state.org).not.toBeNull();
-    expect((state.org as Record<string, unknown>).login).toBe("e2e-owner");
+    expect({
+      repo: state.repo,
+      org: state.org,
+      labels: state.labels,
+      rulesets: state.rulesets,
+      pages: state.pages,
+    }).toEqual({
+      repo: { ...repoFixture, node_id: mintNodeId("repo", repoFixture.full_name, "") },
+      org: orgFixture,
+      labels: [],
+      rulesets: [],
+      pages: null,
+    });
   });
 
   // GitHub stores a team slug lowercase, so the section addresses "core-team" whatever the seed spelled;
@@ -154,14 +164,14 @@ describe("buildState overlay semantics", () => {
       ...state.invitations,
       ...state.pull_bypass_list,
     ];
-    for (let seed = 0; seed < 25; seed++) {
+    forEachSeed(seedsBelow(25), (seed) => {
       const { scenario } = genScenario(new Rng(seed));
       const state = buildState(scenario.live_state, scenario.owner_kind ?? "org");
       const ids = mintingFamilies(state).map((item) => item.id as number);
       expect(ids.every((id) => typeof id === "number")).toBe(true);
-      expect(new Set(ids).size, `seed ${seed}`).toBe(ids.length);
+      expect(new Set(ids).size).toBe(ids.length);
       expect(state.nextId).toBeGreaterThan(Math.max(0, ...ids));
-    }
+    });
   });
 
   test("every section built on the list factory has a completion spec, and nothing else does", () => {
@@ -200,6 +210,17 @@ describe("buildState overlay semantics", () => {
     const third = buildState(undefined, "org");
     expect((third.repo.owner as Record<string, unknown>).login).toBe("e2e-owner");
     expect(third.repo.full_name).toBe("e2e-owner/e2e-repo");
+  });
+
+  test("a seed key named __proto__ is data, as a YAML file can spell it: an own key after the merge, the owner still reslugged", () => {
+    // Parsed, not a literal: `__proto__` in an object literal sets the prototype.
+    const seed = JSON.parse('{"repo": {"owner": {"__proto__": {"example": true}}}}') as LiveState;
+    const owner = buildState(seed, "org", "other-owner/svc").repo.owner as Record<string, unknown>;
+    expect({
+      proto: Object.getPrototypeOf(owner),
+      ownKey: Object.getOwnPropertyDescriptor(owner, "__proto__")?.value,
+      login: owner.login,
+    }).toEqual({ proto: Object.prototype, ownKey: { example: true }, login: "other-owner" });
   });
 });
 
@@ -538,7 +559,17 @@ describe("bypassUser", () => {
       "a sparse seed keeps its login and takes the caller's id",
       { login: "dave" },
       42,
-      { id: 42, login: "dave", html_url: "https://github.com/dave" },
+      {
+        id: 42,
+        node_id: "MDQ6VXNlcj42",
+        avatar_url: "https://avatars.githubusercontent.com/u/42?v=4",
+        gravatar_id: "",
+        url: "https://api.github.com/users/dave",
+        html_url: "https://github.com/dave",
+        type: "User",
+        site_admin: false,
+        login: "dave",
+      },
     ],
     [
       "a seeded id wins over the caller's and drives the derived fields",
@@ -548,25 +579,53 @@ describe("bypassUser", () => {
         id: 5,
         node_id: "MDQ6VXNlcj5",
         avatar_url: "https://avatars.githubusercontent.com/u/5?v=4",
+        gravatar_id: "",
+        url: "https://api.github.com/users/x",
+        html_url: "https://github.com/x",
+        type: "User",
+        site_admin: false,
+        login: "x",
       },
     ],
     [
       "a seed's own scaffold fields win over the defaults",
       { login: "bot", type: "Bot", site_admin: true, url: "https://example.test/bot" },
       7,
-      { type: "Bot", site_admin: true, url: "https://example.test/bot" },
+      {
+        id: 7,
+        node_id: "MDQ6VXNlcj7",
+        avatar_url: "https://avatars.githubusercontent.com/u/7?v=4",
+        gravatar_id: "",
+        url: "https://example.test/bot",
+        html_url: "https://github.com/bot",
+        type: "Bot",
+        site_admin: true,
+        login: "bot",
+      },
     ],
   ])("%s", (_name, seed, id, expected) => {
-    expect(bypassUser(seed, id)).toMatchObject(expected);
+    expect(bypassUser(seed, id)).toEqual(expected);
   });
 
-  test("buildState completes pull_bypass_list seeds to the served shape", () => {
+  test("buildState completes pull_bypass_list seeds to the served shape under a minted id", () => {
     const state = buildState({ pull_bypass_list: [{ login: "dave" }] }, "org");
-    const user = state.pull_bypass_list[0] as Record<string, unknown>;
-    expect(user.login).toBe("dave");
-    expect(typeof user.id).toBe("number");
-    expect(user.type).toBe("User");
-    expect(user.url).toBe("https://api.github.com/users/dave");
+    const id = (state.pull_bypass_list[0] as { id?: unknown } | undefined)?.id;
+    if (typeof id !== "number") {
+      throw new Error(`the served bypass user carries no numeric id: ${JSON.stringify(id)}`);
+    }
+    expect(state.pull_bypass_list).toEqual([
+      {
+        id,
+        node_id: `MDQ6VXNlcj${id}`,
+        avatar_url: `https://avatars.githubusercontent.com/u/${id}?v=4`,
+        gravatar_id: "",
+        url: "https://api.github.com/users/dave",
+        html_url: "https://github.com/dave",
+        type: "User",
+        site_admin: false,
+        login: "dave",
+      },
+    ]);
   });
 });
 

@@ -10,6 +10,7 @@ import { describeProblem, type Problem } from "../../src/problem.js";
 import type { ArtifactUploader } from "../../src/report/artifact-report.js";
 import { REPORT_HEADING } from "../../src/report/composer.js";
 import { ISSUE_TITLE, MARKER_LABEL } from "../../src/report/issue-report.js";
+import { expectSealed } from "../io/leak-sweep.js";
 import { MockApi } from "../mock-api.js";
 import { ROOT } from "../root.js";
 import { withTempDir } from "../temp-dir.js";
@@ -108,9 +109,22 @@ describe("run in multi-repo mode (env glue)", () => {
       },
     });
     expect(await run({ api: api, io: testIo })).toBe(1);
-    const summary = summaries.join("\n");
-    expect(summary).toContain(":warning: drift");
-    expect(summary).toContain("want \\| desc");
+    // One summary per run, its table rows whole: a bare pipe in a value would split a cell.
+    expect(summaries).toEqual([
+      [
+        "## github-settings-as-code (check, 1 repository)",
+        "",
+        "| Repository | Source | Result |",
+        "|---|---|---|",
+        "| o/a | remote | :warning: drift |",
+        "",
+        "### o/a (drift)",
+        "",
+        "| Section | Status | Detail |",
+        "|---|---|---|",
+        '| repository | :warning: drift | repository.description: "want \\| desc" != "live \\| desc" |',
+      ].join("\n"),
+    ]);
   });
 
   test("self-target single-repo run is never redacted (carve-out)", async () => {
@@ -143,6 +157,7 @@ describe("run in multi-repo mode (env glue)", () => {
   const EXCLUDE = (pattern: string): Problem => ({
     code: "input-exclude-pattern-invalid",
     pattern,
+    reason: 'it takes at most one "/", with a non-empty glob on each side of it',
   });
   // A row names the whole Problem where that is the rule, and a message fragment where the whole message would restate
   // the input's option list or a library's own wording.
@@ -167,6 +182,11 @@ describe("run in multi-repo mode (env glue)", () => {
     ["exclude: a/b/c", { INPUT_REPOS: "*", INPUT_EXCLUDE: "a/b/c" }, EXCLUDE("a/b/c")],
     ["exclude: octo/", { INPUT_REPOS: "*", INPUT_EXCLUDE: "octo/" }, EXCLUDE("octo/")],
     ["exclude: /repo", { INPUT_REPOS: "*", INPUT_EXCLUDE: "/repo" }, EXCLUDE("/repo")],
+    [
+      "exclude: svc-[ab",
+      { INPUT_REPOS: "*", INPUT_EXCLUDE: "svc-[ab" },
+      'the "exclude" input pattern "svc-[ab" is not a usable glob: its "[" at 4 has no partner, so remove it',
+    ],
     [
       "a filter with an explicit repos list",
       { INPUT_REPOS: "o/a", INPUT_FORKS: "exclude" },
@@ -239,6 +259,18 @@ describe("run in multi-repo mode (env glue)", () => {
       expect(errors).toContain(`error: ${describeProblem(expected)}`);
     }
   });
+
+  /** The whole public summary of a hidden single-repo target whose one section, repository, ended `status`, as literal text. */
+  const sealedSummary = (status: string) =>
+    [
+      "## github-settings-as-code (check)",
+      "",
+      `${status} - details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository`,
+      "",
+      "| Section | Status | Detail |",
+      "|---|---|---|",
+      `| repository | ${status} | hidden (private repository) |`,
+    ].join("\n");
 
   // Check mode; a drifting row has has_wiki: true against single.yml's false.
   const listPath = (state: string) =>
@@ -338,17 +370,30 @@ describe("run in multi-repo mode (env glue)", () => {
         expect(payload.state).toBe(writes.length > 0 ? "open" : undefined);
         body = payload.body ?? "";
       }
-      if (writes.length > 0 || channel === "artifact") {
-        expect(body).toContain("# settings-as-code private report: o/priv");
-        expect(body).toContain("## Transcript");
-      }
       // The public surfaces stay redacted throughout; only the mask registration names the slug. The summary keeps
       // the per-section statuses and hides the live values behind the placeholder note.
       expect(captured).toContain("mask: o/priv");
-      const publicText = [...captured.filter((line) => !line.startsWith("mask: ")), ...summaries];
-      expect(publicText.join("\n")).not.toContain("o/priv");
-      expect(publicText.join("\n")).not.toContain("has_wiki");
       const summary = summaries.join("\n");
+      if (writes.length > 0 || channel === "artifact") {
+        expect(body).toContain("# settings-as-code private report: o/priv");
+        expect(body).toContain("## Transcript");
+        const hidden = {
+          log: captured.filter((line) => !line.startsWith("mask: ")).join("\n"),
+          summary,
+          outputs: Object.values(outputs).join("\n"),
+        };
+        expectSealed(hidden, { "private report": body }, ["o/priv", "has_wiki"]);
+      } else {
+        // A healthy target delivers no report and prints neither needle even in the clear, so a sweep would have no
+        // control: its surfaces are pinned whole, and text equal to these lines cannot name the slug or a key.
+        expect(captured).toEqual([
+          "mask: o/priv",
+          "report: nothing to deliver for private repository #1",
+          "result: clean",
+        ]);
+        expect(summaries).toEqual([sealedSummary(":white_check_mark: clean")]);
+        expect(outputs).toEqual({ result: "clean", "skipped-sections": "", "repos-result": "{}" });
+      }
       expect(summary).toContain("details hidden");
       expect(summary).toContain("| Section | Status | Detail |");
       expect(summary).toContain(drifts ? ":warning: drift" : ":white_check_mark: clean");
@@ -369,9 +414,17 @@ describe("run in multi-repo mode (env glue)", () => {
     expect(await run({ api: api, io: testIo })).toBe(1); // drift exits 1
     expect(api.calls.some((c) => c.path.includes("/issues"))).toBe(false);
     expect(api.calls.some((c) => c.method === "POST" && c.path.endsWith("/labels"))).toBe(false);
-    const withheld = captured.find((line) => line.includes("visibility could not be verified"));
-    expect(withheld).toStartWith("notice: private repository #1: ");
-    expect(captured.join("\n").replace("mask: o/maybe", "")).not.toContain("o/maybe");
+    // Pinned whole as literal text, every surface: no report is delivered and the same run in the clear prints the
+    // slug nowhere, so a sweep for it would have no control. Text equal to these lines cannot name o/maybe.
+    expect(captured).toEqual([
+      "mask: o/maybe",
+      "notice: private repository #1: visibility could not be verified (the repository-metadata probe failed or was inconclusive - typically the token cannot read the target repository), " +
+        "so the private report was withheld rather than risk delivering it to a public repository. Grant the token metadata read access and re-run; a transient API failure also leaves visibility unverified",
+      "warning: private repository #1: drift - repository. details hidden: the repository is private or internal. Set private-repos: show to reveal them, or run the action inside that repository",
+      "result: drift",
+    ]);
+    expect(summaries).toEqual([sealedSummary(":warning: drift")]);
+    expect(outputs).toEqual({ result: "drift", "skipped-sections": "", "repos-result": "{}" });
   });
 });
 

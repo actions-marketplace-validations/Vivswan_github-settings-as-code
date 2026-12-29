@@ -67,6 +67,9 @@ labels:
     - name: nightly-failure
       color: D93F0B
       description: Automated nightly CI failure
+    - name: parked
+      color: c2e0c6
+      description: Ready and mergeable, kept open by the owner on purpose; do not merge
     - name: release-blocker
       color: B60205
       description: Blocks releases while open - release-health fails release PRs and
@@ -78,9 +81,6 @@ labels:
       color: "5319e7"
       description: Sync this pull request's branch from repo-platform (the workflow
         removes the label)
-    - name: security-nightly
-      color: 1d76db
-      description: Automated nightly security scan findings
 rulesets:
   _undeclared: delete
   entries:
@@ -140,6 +140,7 @@ rulesets:
             require_last_push_approval: false
             required_approving_review_count: 0
             required_review_thread_resolution: true
+            require_extra_approval_for_unattributed_changes: true
         - type: required_linear_history
         - type: required_status_checks
           parameters:
@@ -205,6 +206,22 @@ rulesets:
         ref_name:
           include:
             - v*.*.*
+          exclude: []
+      rules:
+        - type: deletion
+        - type: non_fast_forward
+        - type: update
+      bypass_actors:
+        - actor_id: 5
+          actor_type: RepositoryRole
+          bypass_mode: always
+    - name: source-tags
+      target: tag
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - source-v*
           exclude: []
       rules:
         - type: deletion

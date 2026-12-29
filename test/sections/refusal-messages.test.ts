@@ -5,16 +5,16 @@
  * regex over source text, and each must appear, cooked, inside a string of some test under test/ (a .ts literal or
  * template, or a scenario's expect lists). The failure names the source file, the line, and the literal.
  *
- * Every string literal in a section schema slice, a shared schema helper, or compilable-form.ts is a refusal message
+ * Every string literal in a section schema slice or a shared schema helper is a refusal message
  * unless its position is in the listed exclusions (DATA_CONSTANTS by name, keys, specifiers, type positions,
- * vocabulary calls); in section modules, module.ts, repo-secrets.ts, and problem.ts, every literal inside a
+ * vocabulary calls); in section modules, module.ts, declared.ts, repo-secrets.ts, and problem.ts, every literal inside a
  * message-shaped object ({path, message}), an error:/consequence: property, or an issue-builder body is a message.
  * No reach or helper analysis: a literal cannot hide from a file scan, so a spelling the census does not follow is
  * not a class it has to learn.
  */
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { walk as walkTree } from "estree-walker";
 import { parseSync } from "oxc-parser";
@@ -56,27 +56,10 @@ interface Fragment {
 /** Prose: long enough to be a clause and holding a space. A shorter whole literal is a terse message, pinned whole. */
 const MIN_PROSE_LENGTH = 16;
 
+/** The opening of a thrown invariant's message, which no user reads, so it is never pinned. */
 const INVARIANT_PREFIX = "BUG:";
 
-/**
- * The exclusions, each a syntactic position a string literal can sit in and not be a message; the planted control
- * below carries one literal per position. Every other literal of a literal-first source is a message.
- *
- *   property key                 `{ "error": ... }`, the key itself
- *   module specifier             `import { z } from "zod"`
- *   type position                a literal type, an annotation
- *   vocabulary call              argument 0 of `z.enum([...])`, `z.literal("web")`, `.default("branch")`, `.includes("<num>")`
- *   value method                 `.split(",")`, `.join(", ")`, `.startsWith("-----BEGIN")`, `new RegExp("...")`, `new Set([...])`
- *   comparison or case           `name === ""`, `case "boolean":`
- *   data field                   `path: ["key"]`, `code: "custom"`, `id: "LabelConfig"`, `route: "GET ..."`
- *   as const vocabulary          `["a", "b"] as const`, reached through arrays, objects, and properties only
- *   schema twin                  the argument of `.meta({...})` or `conditional(...)`, a JSON Schema mirror of a refinement
- *   regex source                 a `String.raw` template
- *   invariant                    a "BUG:" message for the developer holding the stack
- *   DATA_CONSTANTS               a named constant holding a key, a pattern piece, or a vocabulary; prose inside one is a message
- *   DATA_FUNCTIONS               a function that assembles regex source
- *   DATA_ARGUMENTS               a data argument of a local factory (`bareRule("creation")`)
- */
+/** Every position exclusion() names has one planted literal in plantedSlice below, so a new exclusion plants its own. */
 const VOCABULARY_CALLS: ReadonlySet<string> = new Set([
   "enum",
   "discriminatedUnion",
@@ -92,6 +75,7 @@ const VOCABULARY_CALLS: ReadonlySet<string> = new Set([
   "endsWith",
 ]);
 
+/** The methods and constructors whose string receiver or argument is data (a separator, a pattern, a lookup key), the Error constructor's thrown text included. */
 const VALUE_METHODS: ReadonlySet<string> = new Set([
   "split",
   "join",
@@ -141,46 +125,35 @@ const DATA_FIELDS: ReadonlySet<string> = new Set([
 /** The calls whose object argument is a JSON Schema twin of a refinement: keys and enum values, never text. */
 const SCHEMA_TWIN_CALLS: ReadonlySet<string> = new Set(["meta", "conditional"]);
 
-/** The functions of compilable-form.ts that assemble regex source: every literal in them is a pattern piece. */
-const DATA_FUNCTIONS: ReadonlySet<string> = new Set(["render", "codePointEscape"]);
-
-/**
- * The local factories and helpers whose string arguments are data (a key name, a rule type, a failure code, a size
- * measure, a definition id), by argument index, and those whose string arguments are pieces a longer message is
- * composed from (pinned by containment). Auditable by name; a control below fails naming an entry no source declares
- * or imports.
- */
+/** Helpers whose string arguments at these indexes are data (a key name, a rule type, a wrapper kind, a noun); a key that renders inside a message is data too, since a containment pin would hold wherever a test spells it. */
 const DATA_ARGUMENTS: Readonly<Record<string, readonly number[]>> = {
   actorList: [0, 1],
+  control: [0],
+  toggle: [0],
   reviewActorHolder: [0],
-  bareRule: [0],
   rule: [0],
-  patternRule: [0],
-  ruleId: [0],
   sectionFailure: [0],
   boundedString: [1],
   sealedSecretConfig: [0],
   variableConfig: [0],
+  wrappedList: [1],
+  knobbedList: [1],
+  commitMessageFamily: [0, 1],
+  githubName: [0],
 };
 
+/** The helpers whose string arguments at these indexes are pieces a longer message is composed from, pinned by containment; a control below fails naming an entry here or above that no source declares or imports. */
 const PIECE_ARGUMENTS: Readonly<Record<string, readonly number[]>> = {
   closedKeyError: [0],
   identifiedBy: [2],
   duplicateFieldIssues: [2],
   duplicateIssues: [2],
-  duplicateVariableNameIssues: [1],
-  duplicateSecretNameIssues: [1],
+  duplicateNameIssues: [1],
   holderError: [0],
-  commitMessageFamily: [0, 1],
-  githubName: [0],
   renamedKeyError: [0, 1, 2, 3],
 };
 
-/**
- * The named constants of the literal-first sources whose string literals are data, not messages: key names,
- * vocabularies, and pattern pieces. A prose-length literal inside one is still a message. Auditable: every entry is
- * a name a reader can open, and a control below fails naming one no source declares.
- */
+/** The named constants of the literal-first sources whose string literals are data (key names, vocabularies, pattern pieces), a prose-length literal inside one still a message; a control below fails naming one no source declares. */
 const DATA_CONSTANTS: ReadonlySet<string> = new Set([
   // shared/schema-helpers.ts
   "UNDECLARED_POLICIES",
@@ -190,7 +163,6 @@ const DATA_CONSTANTS: ReadonlySet<string> = new Set([
   // shared/roles.ts
   "ROLE_FOR_PERMISSION",
   "STANDARD_PERMISSIONS",
-  "INVITATION_ROLES",
   "DEFAULT_ROLE",
   // branches/schema.ts
   "ACTOR_LIST_EXAMPLE",
@@ -198,38 +170,23 @@ const DATA_CONSTANTS: ReadonlySet<string> = new Set([
   // deploy_keys/schema.ts
   "PUBLIC_KEY_ALGORITHMS",
   "BASE64_QUARTET",
-  "BASE64_BLOB",
+  "BASE64_PATTERN",
   "FIELD_SEPARATOR",
   "PRIVATE_KEY_FRAMING",
-  // interaction_limits/schema.ts
-  "INTERACTION_GROUPS",
-  "INTERACTION_EXPIRIES",
   // repository/schema.ts
   "GET_ONLY_KEYS",
   "SECTION_OWNED_KEYS",
-  "REVIEWER_TYPES",
-  "REVIEWER_MODES",
-  "COMMIT_MESSAGE_VOCABULARIES",
   "SQUASH_COMMIT_PAIRS",
   "TOPIC_GRAMMAR",
-  "CREATION_POLICIES",
   // rulesets/schema.ts
   "REF_NAME_TOKENS",
   "REF_NAME_ILLEGAL",
-  "BYPASS_ACTOR_TYPES",
   "IDENTIFIED_ACTOR_TYPES",
-  "PATTERN_OPERATORS",
   // actions/schema.ts
   "REPORTED_ONLY",
   // code_quality_setup, code_scanning_default_setup
   "CODE_QUALITY_LANGUAGES",
   "CODE_SCANNING_LANGUAGES",
-  // compilable-form.ts
-  "GROUP_NAME",
-  "GROUP_REWRITES",
-  "CODE_POINT_ESCAPES",
-  // secret_scanning_custom_patterns/schema.ts
-  "REGEX_SYNTAX",
 ]);
 
 /** A list section's `noun:` at the top level of its declaration names the resource in its duplicate refusal ("names the same label as"). */
@@ -241,6 +198,7 @@ const MESSAGE_KEYS: ReadonlySet<string> = new Set(["message", "error", "conseque
 /** The issue builders of src/problem.ts, by name; their bodies are message positions. */
 const ISSUE_BUILDER = /Issue$/;
 
+/** The node types that open a function, so a top-level `noun:` is told from a nested one. */
 const FUNCTION_TYPES: ReadonlySet<string> = new Set([
   "FunctionDeclaration",
   "FunctionExpression",
@@ -250,6 +208,7 @@ const FUNCTION_TYPES: ReadonlySet<string> = new Set([
 /** The test functions whose first argument is a title, not a string a user reads. */
 const TEST_FUNCTIONS: ReadonlySet<string> = new Set(["test", "describe", "it"]);
 
+/** The shared modules read like a slice: every literal in them is a message. */
 const SHARED_REFUSAL_HELPERS = [
   "schema-helpers",
   "setup-schema",
@@ -335,17 +294,8 @@ function declaredName(declarator: Node): string | undefined {
   return id.type === "Identifier" ? field<string>(id, "name") : undefined;
 }
 
-/**
- * Why a literal at this step is not a message, or undefined when it is one. `ancestors` is the chain from the root
- * down to the literal's parent.
- */
-function exclusion(step: Step, ancestors: readonly Step[]): string | undefined {
-  const { parent, key } = step;
-  if (parent === null) {
-    return undefined;
-  }
-  let twin = false;
-  let constVocabulary = false;
+/** Why the literal's syntactic position under its parent makes it data, or undefined: a property key, a module specifier, a regex source, a case label. */
+function syntaxExclusion(parent: Node, key: string | undefined): string | undefined {
   if (parent.type === "Property" && key === "key") {
     return "property key";
   }
@@ -358,6 +308,11 @@ function exclusion(step: Step, ancestors: readonly Step[]): string | undefined {
   if (parent.type === "SwitchCase") {
     return "case label";
   }
+  return undefined;
+}
+
+/** Why what the literal is compared with, called on, or assigned to makes it data, or undefined: a value method's receiver, a comparison operand, a data field's value. */
+function receiverExclusion(parent: Node, key: string | undefined): string | undefined {
   // The receiver of a value method (`"(|^$".includes(x)`, `["a", "b"].join(", ")`) is data, whatever the argument.
   if (parent.type === "MemberExpression" && key === "object") {
     const method = field<Node>(parent, "property");
@@ -375,34 +330,42 @@ function exclusion(step: Step, ancestors: readonly Step[]): string | undefined {
   if (parent.type === "Property" && key === "value" && DATA_FIELDS.has(keyName(parent) ?? "")) {
     return `data field ${keyName(parent)}`;
   }
-  ancestors.forEach(({ node }, index) => {
+  return undefined;
+}
+
+/** Whether the literal is an argument, at any depth, of a schema twin call, whose object argument carries keys and enum values. */
+function isSchemaTwinArgument(step: Step, ancestors: readonly Step[]): boolean {
+  return ancestors.some(({ node }, index) => {
     // The step below this ancestor: the literal's own step when the ancestor is the parent.
     const below = ancestors[index + 1] ?? step;
-    if (
+    return (
       (node.type === "CallExpression" || node.type === "NewExpression") &&
       SCHEMA_TWIN_CALLS.has(calledName(node) ?? "") &&
       below.key === "arguments"
-    ) {
-      twin = true;
-    }
+    );
   });
-  if (twin) {
+}
+
+/** Whether the literal sits under an `as const` through arrays, objects, and properties alone and holds no prose: a vocabulary, not a message. */
+function isConstVocabulary(step: Step, ancestors: readonly Step[]): boolean {
+  return ancestors.some(({ node }, index) => {
+    if (node.type !== "TSAsExpression" || !isConstAssertion(node)) {
+      return false;
+    }
+    const between = ancestors.slice(index + 1).map(({ node: inner }) => inner.type);
+    return (
+      between.every((type) => ["ArrayExpression", "ObjectExpression", "Property"].includes(type)) &&
+      !holdsProse(step.node)
+    );
+  });
+}
+
+/** Why an ancestor of the literal makes it data, or undefined: a schema twin call, an `as const` vocabulary, a type position, a data constant. */
+function ancestorExclusion(step: Step, ancestors: readonly Step[]): string | undefined {
+  if (isSchemaTwinArgument(step, ancestors)) {
     return "schema twin";
   }
-  ancestors.forEach(({ node }, index) => {
-    if (node.type === "TSAsExpression" && isConstAssertion(node)) {
-      const between = ancestors.slice(index + 1).map(({ node: inner }) => inner.type);
-      if (
-        between.every((type) =>
-          ["ArrayExpression", "ObjectExpression", "Property"].includes(type),
-        ) &&
-        !holdsProse(step.node)
-      ) {
-        constVocabulary = true;
-      }
-    }
-  });
-  if (constVocabulary) {
+  if (isConstVocabulary(step, ancestors)) {
     return "as const vocabulary";
   }
   for (const { node } of ancestors) {
@@ -424,12 +387,31 @@ function exclusion(step: Step, ancestors: readonly Step[]): string | undefined {
     ) {
       return `data constant ${declaredName(node)}`;
     }
-    if (node.type === "FunctionDeclaration" && DATA_FUNCTIONS.has(functionName(node) ?? "")) {
-      return `data function ${functionName(node)}`;
-    }
   }
-  // The literal's holder past any array nesting: a data field, or the call it is an argument of (directly, or as
-  // the receiver of a value method such as `["a", "b"].join(" ")`).
+  return undefined;
+}
+
+/** Why being this call's argument makes the literal data, or undefined: the first argument of a vocabulary call, any argument of a value method, a registered data argument. */
+function argumentExclusion(call: Node, argument: Node): string | undefined {
+  const name = calledName(call) ?? "";
+  const index = field<readonly Node[]>(call, "arguments").indexOf(argument);
+  if (VOCABULARY_CALLS.has(name) && index === 0) {
+    return `vocabulary call ${name}`;
+  }
+  if (VALUE_METHODS.has(name)) {
+    return `value method ${name}`;
+  }
+  if (DATA_ARGUMENTS[name]?.includes(index)) {
+    return `data argument ${name}[${index}]`;
+  }
+  return undefined;
+}
+
+/**
+ * Why the literal's holder past any array nesting makes it data, or undefined: a data field, or the call it is an
+ * argument of (directly, or as the receiver of a value method such as `["a", "b"].join(" ")`).
+ */
+function holderExclusion(step: Step, ancestors: readonly Step[]): string | undefined {
   let depth = ancestors.length - 1;
   while (depth >= 0 && ancestors[depth]?.node.type === "ArrayExpression") {
     depth -= 1;
@@ -448,19 +430,24 @@ function exclusion(step: Step, ancestors: readonly Step[]): string | undefined {
   if (call === undefined || (call.type !== "CallExpression" && call.type !== "NewExpression")) {
     return undefined;
   }
-  const name = calledName(call) ?? "";
-  const argument = ancestors[depth + 1]?.node ?? step.node;
-  const index = field<readonly Node[]>(call, "arguments").indexOf(argument);
-  if (VOCABULARY_CALLS.has(name) && index === 0) {
-    return `vocabulary call ${name}`;
+  return argumentExclusion(call, ancestors[depth + 1]?.node ?? step.node);
+}
+
+/**
+ * Why a literal at this step is not a message, or undefined when it is one. `ancestors` is the chain from the root
+ * down to the literal's parent.
+ */
+function exclusion(step: Step, ancestors: readonly Step[]): string | undefined {
+  const { parent, key } = step;
+  if (parent === null) {
+    return undefined;
   }
-  if (VALUE_METHODS.has(name)) {
-    return `value method ${name}`;
-  }
-  if (DATA_ARGUMENTS[name]?.includes(index)) {
-    return `data argument ${name}[${index}]`;
-  }
-  return undefined;
+  return (
+    syntaxExclusion(parent, key) ??
+    receiverExclusion(parent, key) ??
+    ancestorExclusion(step, ancestors) ??
+    holderExclusion(step, ancestors)
+  );
 }
 
 /** Whether a literal (or any piece of a template) is prose: a vocabulary word never is, so prose in a table is a message. */
@@ -527,6 +514,41 @@ function textsOf(node: Node): { start: number; text: string; whole: boolean }[] 
     .map((quasi) => ({ start: quasi.start, text: cooked(quasi), whole: false }));
 }
 
+/** Whether the literal at this step is a piece of a longer message, pinned by containment: an operand of a `+` chain, a literal inside a template hole, an arm of a conditional, a helper's return, a registered piece argument. */
+function isPiece(step: Step, ancestors: readonly Step[]): boolean {
+  return (
+    ancestors.some(
+      ({ node: ancestor }) => isConcatenation(ancestor) || ancestor.type === "TemplateLiteral",
+    ) ||
+    step.parent?.type === "ConditionalExpression" ||
+    step.parent?.type === "ReturnStatement" ||
+    isPieceArgument(step)
+  );
+}
+
+/** Records the literal's message texts into `into` by offset, the first sighting of an offset winning; a piece that is punctuation alone is skipped. */
+function recordTexts(
+  node: Node,
+  piece: boolean,
+  path: string,
+  text: string,
+  into: Map<number, Fragment>,
+): void {
+  for (const { start, text: value, whole } of textsOf(node)) {
+    if (piece && !/[^\s()[\]{}.,;:]/.test(value)) {
+      continue;
+    }
+    if (!into.has(start)) {
+      into.set(start, {
+        path,
+        line: lineOf(text, start),
+        text: value,
+        whole: whole && !piece,
+      });
+    }
+  }
+}
+
 /** Every message literal under `root`, the exclusions applied at each. */
 function literalsUnder(
   root: Node,
@@ -539,44 +561,20 @@ function literalsUnder(
   walk(
     root,
     (step) => {
-      const { node, parent } = step;
-      if (isStringLiteral(node) || node.type === "TemplateLiteral") {
-        const why = exclusion(step, ancestors);
-        if (why === undefined) {
-          // A piece of a longer message, pinned by containment: an operand of a `+` chain, a literal inside a
-          // template hole, an arm of a conditional, a helper's return, a registered piece argument.
-          const piece =
-            asPiece ||
-            ancestors.some(
-              ({ node: ancestor }) =>
-                isConcatenation(ancestor) || ancestor.type === "TemplateLiteral",
-            ) ||
-            parent?.type === "ConditionalExpression" ||
-            parent?.type === "ReturnStatement" ||
-            isPieceArgument(step);
-          for (const { start, text: value, whole } of textsOf(node)) {
-            if (piece && !/[^\s()[\]{}.,;:]/.test(value)) {
-              continue;
-            }
-            if (!into.has(start)) {
-              into.set(start, {
-                path,
-                line: lineOf(text, start),
-                text: value,
-                whole: whole && !piece,
-              });
-            }
-          }
-        }
-        if (node.type === "TemplateLiteral") {
-          // The holes are read too: a literal inside one is a piece of this message.
-          ancestors.push(step);
-          return undefined;
-        }
-        return false;
+      const { node } = step;
+      if (!(isStringLiteral(node) || node.type === "TemplateLiteral")) {
+        ancestors.push(step);
+        return undefined;
       }
-      ancestors.push(step);
-      return undefined;
+      if (exclusion(step, ancestors) === undefined) {
+        recordTexts(node, asPiece || isPiece(step, ancestors), path, text, into);
+      }
+      if (node.type === "TemplateLiteral") {
+        // The holes are read too: a literal inside one is a piece of this message.
+        ancestors.push(step);
+        return undefined;
+      }
+      return false;
     },
     (node) => {
       if (ancestors[ancestors.length - 1]?.node === node) {
@@ -586,6 +584,76 @@ function literalsUnder(
   );
 }
 
+/** A module statement's declaration: the statement itself, or the one its `export` wraps. */
+function declarationOf(statement: Node): Node | null {
+  return statement.type === "ExportNamedDeclaration"
+    ? field<Node | null>(statement, "declaration")
+    : statement;
+}
+
+/** Every identifier name under the node, in walk order. */
+function identifiersUnder(root: Node): string[] {
+  const names: string[] = [];
+  walk(root, ({ node }) => {
+    if (node.type === "Identifier") {
+      names.push(field<string>(node, "name"));
+    }
+    return undefined;
+  });
+  return names;
+}
+
+/** Whether the node is a `.transform` call inside a live shape, which reports a response outside the documented API shape, never a settings-file refusal. */
+function isLiveTransform(node: Node, liveSpans: readonly Node[]): boolean {
+  return (
+    node.type === "CallExpression" &&
+    calledName(node) === "transform" &&
+    liveSpans.some((span) => span.start <= node.start && node.end <= span.end)
+  );
+}
+
+/** A registered helper's piece arguments (`identifiedBy(key, field, "workflow")`), in index order; none for any other call. */
+function pieceArgumentsOf(call: Node): Node[] {
+  const indexes = PIECE_ARGUMENTS[calledName(call) ?? ""] ?? [];
+  const args = field<readonly Node[]>(call, "arguments");
+  return indexes.flatMap((index) => {
+    const argument = args[index];
+    return argument === undefined ? [] : [argument];
+  });
+}
+
+/** What the message walk gathers: the positions, the pieces, the names messages reach, every declarator, and the function depth of the node under visit. */
+interface Census {
+  positions: Node[];
+  pieces: Node[];
+  named: Set<string>;
+  locals: Node[];
+  functionDepth: number;
+}
+
+/** One node's contribution to the census on entry: a registered helper's piece arguments, a top-level `noun:`, a function opening, a declarator, a message property's value and the names it reaches. */
+function censusEnter(node: Node, census: Census): void {
+  if (node.type === "CallExpression") {
+    census.pieces.push(...pieceArgumentsOf(node));
+  }
+  if (node.type === "Property" && keyName(node) === MODULE_NOUN_KEY && census.functionDepth === 0) {
+    census.pieces.push(field<Node>(node, "value"));
+  }
+  if (FUNCTION_TYPES.has(node.type)) {
+    census.functionDepth += 1;
+  }
+  if (node.type === "VariableDeclarator") {
+    census.locals.push(node);
+  }
+  if (node.type === "Property" && MESSAGE_KEYS.has(keyName(node) ?? "")) {
+    const value = field<Node>(node, "value");
+    census.positions.push(value);
+    for (const name of identifiersUnder(value)) {
+      census.named.add(name);
+    }
+  }
+}
+
 /**
  * A module's message positions: an object literal carrying a `message` property (an issue), an `error` or
  * `consequence` property's value, and the value of a top-level constant an `error`/`message` property names (a
@@ -593,11 +661,13 @@ function literalsUnder(
  * census by the owner's ruling (parse refusals only).
  */
 function messagePositions(program: Node): { positions: Node[]; pieces: Node[] } {
-  const positions: Node[] = [];
-  const pieces: Node[] = [];
-  const named = new Set<string>();
-  const locals: Node[] = [];
-  let functionDepth = 0;
+  const census: Census = {
+    positions: [],
+    pieces: [],
+    named: new Set<string>(),
+    locals: [],
+    functionDepth: 0,
+  };
   // A live shape (`LiveDeployKey`, the repository's naming for a GET body) reports a response outside the documented
   // API shape, never a settings-file refusal; a transform anywhere else (the routed list shape) is a parse position.
   const liveSpans: Node[] = [];
@@ -610,62 +680,27 @@ function messagePositions(program: Node): { positions: Node[]; pieces: Node[] } 
   walk(
     program,
     ({ node }) => {
-      if (
-        node.type === "CallExpression" &&
-        calledName(node) === "transform" &&
-        liveSpans.some((span) => span.start <= node.start && node.end <= span.end)
-      ) {
+      if (isLiveTransform(node, liveSpans)) {
         return false;
       }
-      // A registered helper's piece argument (`identifiedBy(key, field, "workflow")`), and a top-level `noun:`.
-      if (node.type === "CallExpression") {
-        const indexes = PIECE_ARGUMENTS[calledName(node) ?? ""] ?? [];
-        const args = field<readonly Node[]>(node, "arguments");
-        for (const index of indexes) {
-          const argument = args[index];
-          if (argument !== undefined) {
-            pieces.push(argument);
-          }
-        }
-      }
-      if (node.type === "Property" && keyName(node) === MODULE_NOUN_KEY && functionDepth === 0) {
-        pieces.push(field<Node>(node, "value"));
-      }
-      if (FUNCTION_TYPES.has(node.type)) {
-        functionDepth += 1;
-      }
-      if (node.type === "VariableDeclarator") {
-        locals.push(node);
-      }
-      if (node.type === "Property" && MESSAGE_KEYS.has(keyName(node) ?? "")) {
-        const value = field<Node>(node, "value");
-        positions.push(value);
-        walk(value, ({ node: inner }) => {
-          if (inner.type === "Identifier") {
-            named.add(field<string>(inner, "name"));
-          }
-          return undefined;
-        });
-      }
+      censusEnter(node, census);
       return undefined;
     },
     (node) => {
       if (FUNCTION_TYPES.has(node.type)) {
-        functionDepth -= 1;
+        census.functionDepth -= 1;
       }
     },
   );
   // The constants a message names, at the top level or local to the enclosing function (`beside`), one hop.
-  for (const declarator of locals) {
+  const { positions, pieces, named } = census;
+  for (const declarator of census.locals) {
     if (named.has(declaredName(declarator) ?? "")) {
       positions.push(declarator);
     }
   }
   for (const statement of field<readonly Node[]>(program, "body")) {
-    const declaration =
-      statement.type === "ExportNamedDeclaration"
-        ? field<Node | null>(statement, "declaration")
-        : statement;
+    const declaration = declarationOf(statement);
     if (declaration?.type === "FunctionDeclaration") {
       const name = field<string>(field<Node>(declaration, "id"), "name");
       if (ISSUE_BUILDER.test(name) || named.has(name)) {
@@ -676,39 +711,39 @@ function messagePositions(program: Node): { positions: Node[]; pieces: Node[] } 
   return { positions, pieces };
 }
 
+/** The declarations of one module statement that a builder names, the builders themselves aside: each such declarator of a variable statement, or the function. */
+function namedDeclarations(
+  statement: Node,
+  named: ReadonlySet<string>,
+  builders: readonly Node[],
+): Node[] {
+  const declaration = declarationOf(statement);
+  if (declaration?.type === "VariableDeclaration") {
+    return field<readonly Node[]>(declaration, "declarations").filter(
+      (declarator) => named.has(declaredName(declarator) ?? "") && !builders.includes(declarator),
+    );
+  }
+  if (
+    declaration?.type === "FunctionDeclaration" &&
+    named.has(functionName(declaration) ?? "") &&
+    !builders.includes(declaration)
+  ) {
+    return [declaration];
+  }
+  return [];
+}
+
 /** A message position reaches the top-level constants and functions it names, one hop and no further. */
 function builderConstants(program: Node, builders: readonly Node[]): Node[] {
   const named = new Set<string>();
   for (const builder of builders) {
-    walk(builder, ({ node }) => {
-      if (node.type === "Identifier") {
-        named.add(field<string>(node, "name"));
-      }
-      return undefined;
-    });
-  }
-  const constants: Node[] = [];
-  for (const statement of field<readonly Node[]>(program, "body")) {
-    const declaration =
-      statement.type === "ExportNamedDeclaration"
-        ? field<Node | null>(statement, "declaration")
-        : statement;
-    if (declaration?.type === "VariableDeclaration") {
-      for (const declarator of field<readonly Node[]>(declaration, "declarations")) {
-        if (named.has(declaredName(declarator) ?? "") && !builders.includes(declarator)) {
-          constants.push(declarator);
-        }
-      }
-    }
-    if (
-      declaration?.type === "FunctionDeclaration" &&
-      named.has(functionName(declaration) ?? "") &&
-      !builders.includes(declaration)
-    ) {
-      constants.push(declaration);
+    for (const name of identifiersUnder(builder)) {
+      named.add(name);
     }
   }
-  return constants;
+  return field<readonly Node[]>(program, "body").flatMap((statement) =>
+    namedDeclarations(statement, named, builders),
+  );
 }
 
 function parse(path: string, text: string): Node {
@@ -862,11 +897,6 @@ function read(root: string, path: string): string {
 export function refusalSources(root: string): Source[] {
   const sources: Source[] = [];
   const add = (path: string, sites: Sites) => {
-    if (!existsSync(join(root, path))) {
-      throw new Error(
-        `${path} is a refusal source of this census but does not exist; a moved or renamed source is listed again under its new path`,
-      );
-    }
     sources.push({ path, text: read(root, path), sites });
   };
   const sectionDirs = readdirSync(join(root, "src/sections"), { withFileTypes: true })
@@ -883,14 +913,15 @@ export function refusalSources(root: string): Source[] {
   for (const helper of SHARED_REFUSAL_HELPERS) {
     add(`src/sections/shared/${helper}.ts`, "every-literal");
   }
-  // The regex check's own reasons render inside the pattern refusal; the RegExp engine's messages pass through unread.
-  add("src/sections/secret_scanning_custom_patterns/compilable-form.ts", "every-literal");
+  // The one rule check the descriptor cannot express lives beside the generated rows.
+  add("src/sections/rulesets/rule-overrides.ts", "every-literal");
   // The environments section's nested lists validate in their own files.
   for (const nested of ["nested", "branch-policies", "protection-rules"]) {
     add(`src/sections/environments/${nested}.ts`, "message-positions");
   }
-  add("src/sections/shared/repo-secrets.ts", "message-positions");
+  add("src/sections/shared/secrets-and-variables/repo-secrets.ts", "message-positions");
   add("src/sections/contract/module.ts", "message-positions");
+  add("src/sections/contract/declared.ts", "message-positions");
   add("src/problem.ts", "message-positions");
   return sources;
 }
@@ -957,9 +988,7 @@ describe("every parse-refusal message a user can read is pinned by a test", () =
     withTempDir("refusal-sources-", (root) => {
       mkdirSync(join(root, "src/sections/planted"), { recursive: true });
       writeFileSync(join(root, "src/sections/planted/schema.ts"), "export const a = 1;\n");
-      expect(() => refusalSources(root)).toThrow(
-        /^src\/sections\/planted\/index\.ts is a refusal source of this census but does not exist/,
-      );
+      expect(() => refusalSources(root)).toThrow(/ENOENT.*src\/sections\/planted\/index\.ts/);
     }));
 
   /** One literal per exclusion position, then a message in every spelling a source can give one. */
@@ -981,7 +1010,7 @@ describe("every parse-refusal message a user can read is pinned by a test", () =
       'const PLANTED_KINDS = { knobbed: { directives: "a planted directive sentence inside an as const table", renamed: true } } as const;',
       'const twin = z.object({}).meta({ anyOf: [{ required: ["contexts"] }] });',
       'const pattern = new RegExp("^[a-z]+$"); const names = new Set(["a", "b"]); const ok = !"(|^$".includes(previous);',
-      'function render(): string { return "[^"; }',
+      'const knob = knobbedList(entry, "knobbed", (knobs) => knobs);',
       'throw new Error("BUG: a planted invariant names no user");',
       // messages, every spelling
       'export const Word = z.string({ error: "probe" });',
@@ -1029,7 +1058,7 @@ describe("every parse-refusal message a user can read is pinned by a test", () =
       '  ...identifiedBy("planted", "name", "planted thing"),',
       '  noun: "planted noun",',
       '  validate: (label: string) => [{ path: "[0].key", message: WHY(label) }, { path: "[1].key", message: "probe" }, { path: "[2].key", message: plantedWhy() }, ...malformedListIssues()],',
-      '  shape: loosen(z.object({ title: z.string({ error: "Please declare a title" }) })),',
+      '  shape: open({ title: z.string({ error: "Please declare a title" }) }),',
       '  closedSurface: { consequence: "the planted body carries only the name", other: { consequence: "drops keys" } },',
       '  endpoints: { list: { statuses: { 200: "the planted list, which no refusal quotes" } } },',
       "};",

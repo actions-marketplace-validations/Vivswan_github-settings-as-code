@@ -1,7 +1,8 @@
 /**
- * The validated brand (ValidatedInput, ValidatedBrand, ValidatedSettings) is minted at ONE site, validateSettingsDoc's
- * success return; every other value carrying it is read off that document. A cast to a branded type anywhere else is a
- * second mint that skips the file-only checks, so the tree is scanned for one.
+ * Each proof brand is minted at ONE site, the validator's success return, and every other value carrying it is read
+ * off that document: the validated brand (ValidatedInput, ValidatedBrand, ValidatedSettings) at validateSettingsDoc's
+ * mint, the plainness proof (ProvedPlain) at validateSectionShapes'. A cast to a branded type anywhere
+ * else is a second mint that skips the checks the brand stands for, so the tree is scanned for one.
  *
  * Scope: the scan catches casts written in the ordinary form (`as`, `<T>`) to the brand or to a type that carries it
  * in an annotated data or return position. A value laundered through `any`, `never`, `typeof`, an inferred member
@@ -14,31 +15,52 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { type Node as ESTreeNode, walk } from "estree-walker";
 import { parseSync } from "oxc-parser";
 import { ROOT } from "../root.js";
 
-/** The brand's own names: the carrier aliases and the unique symbols they key on. */
-const BRAND_NAMES = [
-  "ValidatedBrand",
-  "ValidatedInput",
-  "ValidatedSettings",
-  "validatedInput",
-  "validatedSettings",
-] as const;
+interface Brand {
+  /** The brand's own names: the carrier aliases and the unique symbols they key on. */
+  readonly names: readonly string[];
 
-/** The mint, named so a move is a deliberate edit here. */
-const MINT = {
-  file: "src/engine/orchestrate.ts",
-  within: "validateSettingsDoc",
-  text: "resolved as ValidatedSettings",
+  /** The mint, named so a move is a deliberate edit here. */
+  readonly mint: Cast;
+}
+
+const VALIDATED: Brand = {
+  names: [
+    "ValidatedBrand",
+    "ValidatedInput",
+    "ValidatedSettings",
+    "validatedInput",
+    "validatedSettings",
+  ],
+  mint: {
+    file: "src/engine/orchestrate.ts",
+    within: "mintValidatedSettings",
+    text: "resolved as ValidatedSettings",
+  },
+};
+
+const PROVED_PLAIN: Brand = {
+  names: ["ProvedPlain", "provedPlain"],
+  mint: {
+    file: "src/engine/validate.ts",
+    within: "validateSectionShapes",
+    text: "parsedSections as ProvedPlain<SettingsFile>",
+  },
 };
 
 const SCANNED_DIRS = ["src", "test", ".github/scripts"];
 
 interface Cast {
+  /** The repo-relative path of the file the cast sits in. */
   file: string;
+
   /** The enclosing function declaration's name; "<module>" at the top level. */
   within: string;
+
+  /** The cast expression's source text. */
   text: string;
 }
 
@@ -49,11 +71,7 @@ interface Source {
 
 type Node = { type: string; start: number; end: number } & Record<string, unknown>;
 
-/**
- * A type reached only through a function's parameters consumes a branded value; it does not carry one. Of these node
- * kinds only the type parameters and the return type are descended when deciding whether a declaration carries the
- * brand.
- */
+/** The node kinds of which only the type parameters and the return type are descended: a type reached only through a function's parameters consumes a branded value and does not carry one. */
 const FUNCTION_POSITIONS = new Set([
   "TSFunctionType",
   "TSConstructorType",
@@ -66,23 +84,19 @@ function isNode(value: unknown): value is Node {
   return typeof value === "object" && value !== null && typeof (value as Node).type === "string";
 }
 
-function children(node: Node): Node[] {
-  const out: Node[] = [];
-  for (const [key, value] of Object.entries(node)) {
-    if (key === "type") {
-      continue;
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (isNode(item)) {
-          out.push(item);
-        }
+/**
+ * estree-walker over this file's nodes, the synthetic class shapes included (it finds children by the fields carrying
+ * a `type`). `enter` answering false skips the node's children and its `leave`.
+ */
+function walkNodes(root: Node, enter: (node: Node) => boolean, leave: () => void): void {
+  walk(root as unknown as ESTreeNode, {
+    enter(node) {
+      if (!enter(node as unknown as Node)) {
+        this.skip();
       }
-    } else if (isNode(value)) {
-      out.push(value);
-    }
-  }
-  return out;
+    },
+    leave,
+  });
 }
 
 function parse(source: Source): Node {
@@ -237,40 +251,84 @@ function isBound(type: Node, bound: Bound): boolean {
   return typeName?.type === "Identifier" && bound.has(typeName.name as string);
 }
 
+/** The shape a declaration node declares: an alias or interface node itself, a named class's shape, else undefined. */
+function declaredShape(node: Node): Node | undefined {
+  if (node.type === "TSTypeAliasDeclaration" || node.type === "TSInterfaceDeclaration") {
+    return node;
+  }
+  if (node.type === "ClassDeclaration" && isNode(node.id)) {
+    return classShape(node);
+  }
+  return undefined;
+}
+
+/** The members of a resolved shape: an interface body's or a type literal's; undefined for any other shape. */
+function shapeMembers(shape: Node): Node[] | undefined {
+  if (shape.type === "TSInterfaceDeclaration") {
+    return (shape.body as Node).body as Node[];
+  }
+  if (shape.type === "TSTypeLiteral") {
+    return shape.members as Node[];
+  }
+  return undefined;
+}
+
 /**
  * The parsed tree plus every type alias, interface, and class by file and name, for resolving `Carrier["field"]` to
  * the field's type and for judging a name where it is declared.
  */
 class Tree {
+  /** Every parsed file beside its source. */
   readonly programs: Array<{ source: Source; program: Node }> = [];
+
   /** A name declared twice in one file (merged interfaces, a nested scope) keeps both declarations. */
   readonly declarations = new Map<string, Map<string, Declared[]>>();
+
+  /** Each file's import aliases, local name to imported name. */
+  private readonly aliases = new Map<string, Map<string, string>>();
 
   constructor(sources: readonly Source[]) {
     for (const source of sources) {
       const program = parse(source);
       this.programs.push({ source, program });
-      this.collect(program, source.file, NO_BOUND);
+      this.collect(program, source.file);
     }
   }
 
-  private collect(node: Node, file: string, outer: Bound): void {
-    const bound = bindTypeParameters(node, outer);
-    const body =
-      node.type === "TSTypeAliasDeclaration" || node.type === "TSInterfaceDeclaration"
-        ? node
-        : node.type === "ClassDeclaration" && isNode(node.id)
-          ? classShape(node)
-          : undefined;
-    if (body !== undefined) {
-      const perFile = this.declarations.get(file) ?? new Map<string, Declared[]>();
-      const name = (node.id as Node).name as string;
-      perFile.set(name, [...(perFile.get(name) ?? []), { file, body, bound }]);
-      this.declarations.set(file, perFile);
+  private collect(program: Node, file: string): void {
+    const bounds: Bound[] = [NO_BOUND];
+    const enter = (node: Node): boolean => {
+      const bound = bindTypeParameters(node, bounds.at(-1) ?? NO_BOUND);
+      bounds.push(bound);
+      if (node.type === "ImportSpecifier") {
+        this.collectAlias(node, file);
+      }
+      const body = declaredShape(node);
+      if (body !== undefined) {
+        const perFile = this.declarations.get(file) ?? new Map<string, Declared[]>();
+        const name = (node.id as Node).name as string;
+        perFile.set(name, [...(perFile.get(name) ?? []), { file, body, bound }]);
+        this.declarations.set(file, perFile);
+      }
+      return true;
+    };
+    walkNodes(program, enter, () => bounds.pop());
+  }
+
+  /** `import { Imported as Local }`: the local name stands for the imported one wherever the file references it. */
+  private collectAlias(specifier: Node, file: string): void {
+    const imported = memberName(specifier.imported as Node);
+    const local = (specifier.local as Node).name as string;
+    if (imported !== undefined && imported !== local) {
+      const perFile = this.aliases.get(file) ?? new Map<string, string>();
+      perFile.set(local, imported);
+      this.aliases.set(file, perFile);
     }
-    for (const child of children(node)) {
-      this.collect(child, file, bound);
-    }
+  }
+
+  /** The name `name` stands for in `file`: what an import alias imports, else itself. */
+  private imported(file: string, name: string): string {
+    return this.aliases.get(file)?.get(name) ?? name;
   }
 
   /**
@@ -279,7 +337,9 @@ class Tree {
    */
   declaration(file: string, name: string): Declared | undefined {
     const local = this.declarations.get(file)?.get(name);
-    const candidates = local ?? [...this.declarations.values()].flatMap((m) => m.get(name) ?? []);
+    const elsewhere = this.imported(file, name);
+    const candidates =
+      local ?? [...this.declarations.values()].flatMap((m) => m.get(elsewhere) ?? []);
     return candidates.length === 1 ? candidates[0] : undefined;
   }
 
@@ -290,7 +350,7 @@ class Tree {
   carries(file: string, name: string, carriers: Carriers): boolean {
     return this.declarations.get(file)?.has(name) === true
       ? carriers.keys.has(key(file, name))
-      : carriers.names.has(name);
+      : carriers.names.has(this.imported(file, name));
   }
 
   /**
@@ -315,12 +375,7 @@ class Tree {
       declaration.body.type === "TSTypeAliasDeclaration"
         ? (declaration.body.typeAnnotation as Node)
         : declaration.body;
-    const members =
-      shape.type === "TSInterfaceDeclaration"
-        ? ((shape.body as Node).body as Node[])
-        : shape.type === "TSTypeLiteral"
-          ? (shape.members as Node[])
-          : undefined;
+    const members = shapeMembers(shape);
     const properties = members?.filter((m) => m.type === "TSPropertySignature") ?? [];
     // A computed key is a written name only when it is a string literal; an identifier there is a variable.
     const nameOf = (m: Node): string | undefined =>
@@ -349,6 +404,46 @@ class Tree {
     }
   }
 
+  /** A function position by its type parameters and return type (a setter by its annotation), its parameters left out. */
+  private functionPositionMentions(
+    file: string,
+    node: Node,
+    carriers: Carriers,
+    bound: Bound,
+  ): boolean {
+    const parts =
+      node.kind === "set" ? [setterAnnotation(node)] : [node.typeParameters, node.returnType];
+    return parts.filter(isNode).some((part) => this.mentions(file, part, carriers, bound));
+  }
+
+  /** An identifier: a carrier by name, or a type parameter by its constraint in the scope declaring it. */
+  private identifierMentions(
+    file: string,
+    name: string,
+    carriers: Carriers,
+    bound: Bound,
+  ): boolean {
+    const constrained = bound.get(name);
+    if (constrained === undefined) {
+      return this.carries(file, name, carriers);
+    }
+    const { constraint, scope } = constrained;
+    return (
+      constraint !== undefined &&
+      this.follow(constraint, () => this.mentions(file, constraint, carriers, scope))
+    );
+  }
+
+  /** The member a string-literal index picks off an indexed access's object type, where it is declared; undefined when it does not resolve. */
+  private pickedMember(file: string, node: Node): Declared | undefined {
+    const index = node.indexType as Node;
+    const literal = index.type === "TSLiteralType" ? (index.literal as Node) : undefined;
+    if (literal?.type === "Literal" && typeof literal.value === "string") {
+      return this.member(file, node.objectType as Node, literal.value);
+    }
+    return undefined;
+  }
+
   /**
    * True when a carrier is named at or under `node` in `file`, outside the parameters of a function position. A type
    * parameter in `bound` is judged by its constraint, in the scope declaring it. An indexed access `T["k"]` on a
@@ -356,39 +451,58 @@ class Tree {
    * `RepoRunOptions["mode"]` does not carry what `RepoRunOptions["settings"]` does; an unresolvable one is judged by
    * its parts.
    */
-  mentions(file: string, node: Node, carriers: Carriers, outer: Bound = NO_BOUND): boolean {
-    const bound = bindTypeParameters(node, outer);
+  mentions(file: string, root: Node, carriers: Carriers, outer: Bound = NO_BOUND): boolean {
+    const bounds: Bound[] = [outer];
+    let found = false;
+    const enter = (node: Node): boolean => {
+      const bound = bindTypeParameters(node, bounds.at(-1) ?? NO_BOUND);
+      const verdict = found ? true : this.ownVerdict(file, node, carriers, bound);
+      if (verdict !== undefined) {
+        found ||= verdict;
+        return false;
+      }
+      bounds.push(bound);
+      return true;
+    };
+    walkNodes(root, enter, () => bounds.pop());
+    return found;
+  }
+
+  /** What a node says by itself: a function position, an identifier, a named property, a tuple label, a qualified name, a resolvable indexed access; undefined for a node judged by its children. */
+  private ownVerdict(
+    file: string,
+    node: Node,
+    carriers: Carriers,
+    bound: Bound,
+  ): boolean | undefined {
     if (FUNCTION_POSITIONS.has(node.type)) {
-      const parts =
-        node.kind === "set" ? [setterAnnotation(node)] : [node.typeParameters, node.returnType];
-      return parts.filter(isNode).some((part) => this.mentions(file, part, carriers, bound));
+      return this.functionPositionMentions(file, node, carriers, bound);
     }
     if (node.type === "Identifier") {
-      const name = node.name as string;
-      const constrained = bound.get(name);
-      if (constrained === undefined) {
-        return this.carries(file, name, carriers);
-      }
-      const { constraint, scope } = constrained;
-      return (
-        constraint !== undefined &&
-        this.follow(constraint, () => this.mentions(file, constraint, carriers, scope))
-      );
+      return this.identifierMentions(file, node.name as string, carriers, bound);
+    }
+    // A written property name is a key, not a type: only its annotation can carry. A computed key may name a brand symbol.
+    if (node.type === "TSPropertySignature" && node.computed !== true) {
+      const annotation = node.typeAnnotation;
+      return isNode(annotation) && this.mentions(file, annotation, carriers, bound);
+    }
+    // A tuple label is a name, not a type: only the element's type can carry.
+    if (node.type === "TSNamedTupleMember") {
+      return this.mentions(file, node.elementType as Node, carriers, bound);
+    }
+    // The right side of `ns.Name` is a member of `ns`, read by its own name and never through this file's aliases.
+    if (node.type === "TSQualifiedName") {
+      return carriers.names.has((node.right as Node).name as string);
     }
     if (node.type === "TSIndexedAccessType" && !isBound(node.objectType as Node, bound)) {
-      const index = node.indexType as Node;
-      const literal = index.type === "TSLiteralType" ? (index.literal as Node) : undefined;
-      const picked =
-        literal?.type === "Literal" && typeof literal.value === "string"
-          ? this.member(file, node.objectType as Node, literal.value)
-          : undefined;
+      const picked = this.pickedMember(file, node);
       if (picked !== undefined) {
         return this.follow(picked.body, () =>
           this.mentions(picked.file, picked.body, carriers, picked.bound),
         );
       }
     }
-    return children(node).some((child) => this.mentions(file, child, carriers, bound));
+    return undefined;
   }
 }
 
@@ -398,8 +512,8 @@ class Tree {
  * fixpoint: RepoRunOptions holds a ValidatedSettings, so a cast to RepoRunOptions mints too. A type that only takes
  * the brand as a parameter (SectionModule's plan) is a consumer and stays out.
  */
-function brandCarriers(tree: Tree): Carriers {
-  const carriers: Carriers = { keys: new Set(), names: new Set(BRAND_NAMES) };
+function brandCarriers(tree: Tree, brand: Brand): Carriers {
+  const carriers: Carriers = { keys: new Set(), names: new Set(brand.names) };
   let grew = true;
   while (grew) {
     grew = false;
@@ -421,31 +535,38 @@ function brandCarriers(tree: Tree): Carriers {
 function brandCasts(tree: Tree, carriers: Carriers): Cast[] {
   const casts: Cast[] = [];
   for (const { source, program } of tree.programs) {
-    const walk = (node: Node, within: string, outer: Bound): void => {
-      const scope =
-        node.type === "FunctionDeclaration" && isNode(node.id) ? (node.id.name as string) : within;
-      const bound = bindTypeParameters(node, outer);
-      if (node.type === "TSAsExpression" || node.type === "TSTypeAssertion") {
-        if (tree.mentions(source.file, node.typeAnnotation as Node, carriers, bound)) {
-          casts.push({
-            file: source.file,
-            within: scope,
-            text: source.text.slice(node.start, node.end).replace(/\s+/g, " "),
-          });
-        }
+    const scopes: Array<{ within: string; bound: Bound }> = [
+      { within: "<module>", bound: NO_BOUND },
+    ];
+    const enter = (node: Node): boolean => {
+      const outer = scopes.at(-1) ?? { within: "<module>", bound: NO_BOUND };
+      const within =
+        node.type === "FunctionDeclaration" && isNode(node.id)
+          ? (node.id.name as string)
+          : outer.within;
+      const bound = bindTypeParameters(node, outer.bound);
+      scopes.push({ within, bound });
+      const isCast = node.type === "TSAsExpression" || node.type === "TSTypeAssertion";
+      if (isCast && tree.mentions(source.file, node.typeAnnotation as Node, carriers, bound)) {
+        casts.push({
+          file: source.file,
+          within,
+          text: source.text.slice(node.start, node.end).replace(/\s+/g, " "),
+        });
       }
-      for (const child of children(node)) {
-        walk(child, scope, bound);
-      }
+      return true;
     };
-    walk(program, "<module>", NO_BOUND);
+    walkNodes(program, enter, () => scopes.pop());
   }
   return casts;
 }
 
-export function scanBrand(sources: readonly Source[]): { carriers: Set<string>; casts: Cast[] } {
+export function scanBrand(
+  sources: readonly Source[],
+  brand: Brand = VALIDATED,
+): { carriers: Set<string>; casts: Cast[] } {
   const tree = new Tree(sources);
-  const carriers = brandCarriers(tree);
+  const carriers = brandCarriers(tree, brand);
   return { carriers: carriers.names, casts: brandCasts(tree, carriers) };
 }
 
@@ -465,7 +586,8 @@ function readTree(): Source[] {
 }
 
 describe("the validated brand's mint", () => {
-  const { carriers, casts } = scanBrand(readTree());
+  const sources = readTree();
+  const { carriers, casts } = scanBrand(sources);
 
   test("the carrier closure reaches the run options, not the module contract or a picked plain field", () => {
     expect(carriers.has("RepoRunOptions")).toBe(true);
@@ -476,7 +598,15 @@ describe("the validated brand's mint", () => {
   });
 
   test("exactly one cast constructs it: the validator's success return", () => {
-    expect(casts).toEqual([MINT]);
+    expect(casts).toEqual([VALIDATED.mint]);
+  });
+
+  // The ValidatedSettings mint takes the proof as a parameter, so it consumes the plainness brand and never carries
+  // it: the two brands have one mint each, not a shared one.
+  test("the plainness proof has its own single mint: the section walk's success return", () => {
+    const plain = scanBrand(sources, PROVED_PLAIN);
+    expect(plain.carriers.has("ValidatedSettings")).toBe(false);
+    expect(plain.casts).toEqual([PROVED_PLAIN.mint]);
   });
 
   test("a cast to the brand, a carrier, or an inline type holding one is found (positive control)", () => {
@@ -681,6 +811,42 @@ describe("the validated brand's mint", () => {
       "carrier.ts: raw as Shape",
       'plain.ts: raw as Outer["value"]',
       "importer.ts: raw as Shape",
+    ]);
+  });
+
+  // An import may rename the brand, so a cast spelled with the local name is the same second mint.
+  test("an import alias is judged as the name it imports", () => {
+    const files = [
+      {
+        file: "shape.ts",
+        text: "export type Shape = { settings: ValidatedSettings; name: string };",
+      },
+      {
+        file: "alias.ts",
+        text: [
+          'import type { ValidatedSettings as VS } from "./x.js";',
+          'import { type Shape as S, other as VSS } from "./shape.js";',
+          "export const a = raw as VS;",
+          'export const b = raw as S["settings"];',
+          'export const c = raw as S["name"];',
+          "export const d = raw as VSS;",
+          "type Plain = { VS: string };",
+          "export const e = raw as { VS: string };",
+          "export const f = raw as Plain;",
+          "export const g = raw as { [VS]: string };",
+          "export const h = raw as [VS: string];",
+          "export const i = raw as E.VS;",
+          "export const j = raw as [label: VS];",
+          "export const k = raw as ns.ValidatedSettings;",
+        ].join("\n"),
+      },
+    ];
+    expect(scanBrand(files).casts.map((c) => `${c.file}: ${c.text}`)).toEqual([
+      "alias.ts: raw as VS",
+      'alias.ts: raw as S["settings"]',
+      "alias.ts: raw as { [VS]: string }",
+      "alias.ts: raw as [label: VS]",
+      "alias.ts: raw as ns.ValidatedSettings",
     ]);
   });
 });

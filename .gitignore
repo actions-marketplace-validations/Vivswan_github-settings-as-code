@@ -42,8 +42,6 @@ CLAUDE.local.md
 *.tmp
 
 ## CI workspace paths (repo-platform)
-/.repo-platform-judge/
-/.zizmor-fleet-policy.yml
 /results.sarif
 /trivy_envs.txt
 /typos-v*.tar.gz
@@ -143,6 +141,7 @@ tmbootpicker.efi
 .directory
 
 # Linux trash folder which might appear on any partition or disk
+.Trash/
 .Trash-*
 
 # .nfs files are created when an open file is removed but is still being accessed
@@ -253,6 +252,9 @@ http-client.private.env.json
 # Github Copilot persisted session migrations, see: https://github.com/microsoft/copilot-intellij-feedback/issues/712#issuecomment-3322062215
 .idea/**/copilot.data.migration.*.xml
 
+# Kubernetes Plugin
+.idea/kubernetes/configs/kubeconfig_*
+
 ## Node (github/gitignore Node.gitignore)
 # Logs
 logs
@@ -339,6 +341,9 @@ out
 dist
 .output
 
+# NitroJS
+.nitro/
+
 # Gatsby files
 .cache/
 # Comment in the public line in if your project uses Gatsby and not Next.js
@@ -397,6 +402,17 @@ dist
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+
+# Astro generated types
+.astro/
+
+# Turbo Repo (https://turborepo.dev/)
+.turbo
+
+# Nx (https://nx.dev/)
+.nx/cache
+.nx/workspace-data
+.nx/migrate-runs
 
 ## bun (github/gitignore bun.gitignore)
 # Logs

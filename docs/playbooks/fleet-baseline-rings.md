@@ -55,11 +55,11 @@ Two details in that file earn a sentence each:
 
 Capability boundaries decide what belongs in a shared baseline for a mixed fleet:
 
-| The setting | Example | Where it goes |
-|---|---|---|
-| Exists only on public repositories | Private vulnerability reporting | A job scoped with `visibility: public` |
-| Gated by plan, not visibility | Secret scanning on private repositories needs Advanced Security, which no discovery filter can see | A topic-marked capability cohort, the same mechanism as the rings |
-| Accepted everywhere, applied on public only | `selected_actions.patterns_allowed` | The baseline; private repositories rely on `github_owned_allowed` and `verified_allowed` alone |
+| The setting                                 | Example                                                                                            | Where it goes                                                                                  |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Exists only on public repositories          | Private vulnerability reporting                                                                    | A job scoped with `visibility: public`                                                         |
+| Gated by plan, not visibility               | Secret scanning on private repositories needs Advanced Security, which no discovery filter can see | A topic-marked capability cohort, the same mechanism as the rings                              |
+| Accepted everywhere, applied on public only | `selected_actions.patterns_allowed`                                                                | The baseline; private repositories rely on `github_owned_allowed` and `verified_allowed` alone |
 
 ## The layers
 
@@ -131,7 +131,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.curated) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+      - uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           mode: render
           settings-file: |
@@ -139,7 +139,7 @@ jobs:
             .github/settings/rings/${{ matrix.ring }}.yml
             .github/repos/${{ matrix.ring }}/${{ matrix.repo }}.yml
           rendered-file: merged/${{ matrix.repo }}.yml
-      - uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+      - uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           token: ${{ secrets.FLEET_TOKEN }}
           repository: acme/${{ matrix.repo }}
@@ -154,14 +154,14 @@ jobs:
         ring: [settings-ring-0, settings-ring-1]
     steps:
       - uses: actions/checkout@v7
-      - uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+      - uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           mode: render
           settings-file: |
             .github/settings/baseline.yml
             .github/settings/rings/${{ matrix.ring }}.yml
           rendered-file: merged/${{ matrix.ring }}.yml
-      - uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+      - uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           token: ${{ secrets.FLEET_TOKEN }}
           repos: "*"
@@ -171,9 +171,13 @@ jobs:
           defaults-file: merged/${{ matrix.ring }}.yml
 ```
 
-`fail-fast: false` keeps one repository's failure from cancelling the rest of the matrix, and the `if` skips the `curated` job while the tree is empty (a matrix cannot include nothing). The render steps need no token: they fold local files and write the rendered documents the apply steps read. The `exclude` input takes the curated names as wildcard patterns, so a curated repository that still carries a ring topic is never applied by both jobs.
+`fail-fast: false` keeps one repository's failure from cancelling the rest of the matrix, and the `if` skips the `curated` job while the tree is empty (a matrix cannot include nothing). The render steps need no token: they fold local files and write the rendered documents the apply steps read.
 
-The `curated` matrix runs one job per file, and a matrix runs at most 256 jobs. Past that, split only the `curated` job by cohort folder into copies; the `fileless` job stays single, and its `exclude` keeps listing every curated name across all cohorts, or a cohort's fallback run would apply the bare baseline to another cohort's curated repository that has no remote settings file. To preview a baseline change before it lands, run the same rendered documents through `mode: check` on pull requests, as in [Preview the blast radius](preview-blast-radius.md).
+The `exclude` input takes the curated names as wildcard patterns, so a curated repository that still carries a ring topic is never applied by both jobs.
+
+The `curated` matrix runs one job per file, and a matrix runs at most 256 jobs. Past that, split only the `curated` job by cohort folder into copies, while the `fileless` job stays single. Its `exclude` keeps listing every curated name across all cohorts, or a cohort's fallback run would apply the bare baseline to another cohort's curated repository that has no remote settings file.
+
+To preview a baseline change before it lands, run the same rendered documents through `mode: check` on pull requests, as in [Preview the blast radius](preview-blast-radius.md).
 
 ## Enrollment and promotion
 

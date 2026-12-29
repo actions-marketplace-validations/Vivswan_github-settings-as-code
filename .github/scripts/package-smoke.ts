@@ -12,31 +12,25 @@
  * directory is removed on every path, failure included.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CLI_COMMANDS } from "../../src/cli/program.js";
 import { SECTION_KEYS } from "../../src/schema.js";
+import { command, must, STREAMED } from "./lib/command.js";
+import { runMain } from "./lib/entry.js";
 import { SCHEMA_ID } from "./lib/schema-id.js";
 
 /** This script lives at .github/scripts/, two levels below the repository root. */
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 
+/** The name the consumer imports, as package.json publishes it. */
 const PACKAGE = "@vivswan/github-settings-as-code";
 
-/**
- * The node that runs the consumer. The build tooling (tsdown) needs a newer
- * node than the engines floor package.json advertises, so CI builds on the
- * PATH node and names the floor's binary here for the consumer alone.
- */
+/** The consumer's node: tsdown needs a newer node than the engines floor package.json advertises, so CI builds on the PATH node and names the floor's binary here for the consumer alone. */
 const CONSUMER_NODE = process.env.SMOKE_CONSUMER_NODE ?? "node";
 
-/**
- * The consumer's runtime import. The section list and the schema id are
- * pinned from this checkout's source, so the tarball's bundle must expose
- * exactly what src/ declares, not merely something.
- */
+/** The consumer's runtime import; the section list and the schema id are pinned from this checkout's source, so the tarball's bundle must expose exactly what src/ declares. */
 const NODE_CONSUMER = `import { deepStrictEqual } from "node:assert/strict";
 import { SECTION_KEYS, validateSettings } from "${PACKAGE}";
 import { INPUT_DECLS } from "${PACKAGE}/internal";
@@ -50,11 +44,7 @@ deepStrictEqual(INPUT_DECLS["on-missing-permission"].default, "fail");
 console.log("imported " + SECTION_KEYS.length + " section keys, the internal entry, and the schema");
 `;
 
-/**
- * The consumer compiled against index.d.ts and internal.d.ts, no client behind it. The expect-error lines are the
- * controls that the bundle keeps DenialPolicy nominal (the literal is its public shape, so only the
- * private member rejects it) and keeps the context branded with its section's key.
- */
+/** Compiled against index.d.ts and internal.d.ts with no client behind it; the expect-error lines are the controls that the bundle keeps DenialPolicy nominal (only its private member rejects the literal) and the context branded with its section's key. */
 const TS_CONSUMER = `import {
   type GitHubClient,
   planContext,
@@ -105,30 +95,24 @@ const SETTINGS_FILE = "labels:\n  - name: bug\n    color: d73a4a\n";
 const INVALID_SETTINGS_FILE = "labels:\n  - color: d73a4a\n";
 
 /** Run a command to completion in `cwd`, streaming its output; a non-zero exit throws. */
-function run(command: string, args: string[], cwd: string): void {
-  console.log(`$ ${[command, ...args].join(" ")}`);
-  execFileSync(command, args, { cwd, stdio: "inherit" });
+function run(program: string, args: string[], cwd: string): void {
+  console.log(`$ ${[program, ...args].join(" ")}`);
+  must([program, ...args], { cwd, ...STREAMED });
 }
 
 /** Run a command expected to fail; any other exit code, zero included, throws. */
-function expectExit(code: number, command: string, args: string[], cwd: string): void {
-  console.log(`$ ${[command, ...args].join(" ")}  # expecting exit ${code}`);
-  const result = spawnSync(command, args, { cwd, stdio: "inherit" });
-  if (result.status !== code) {
-    throw new Error(
-      `${[command, ...args].join(" ")} exited ${result.status ?? "by signal"}, expected ${code}`,
-    );
+function expectExit(code: number, program: string, args: string[], cwd: string): void {
+  console.log(`$ ${[program, ...args].join(" ")}  # expecting exit ${code}`);
+  const { status } = command([program, ...args], { cwd, ...STREAMED });
+  if (status !== code) {
+    throw new Error(`${[program, ...args].join(" ")} exited ${status}, expected ${code}`);
   }
 }
 
 /** Run a command and return its stdout. */
-function capture(command: string, args: string[], cwd: string): string {
-  console.log(`$ ${[command, ...args].join(" ")}`);
-  return execFileSync(command, args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+function capture(program: string, args: string[], cwd: string): string {
+  console.log(`$ ${[program, ...args].join(" ")}`);
+  return must([program, ...args], { cwd, stderr: "inherit" }).stdout;
 }
 
 export interface SmokeDirs {
@@ -167,16 +151,28 @@ export function packedTarball(packJson: string, destination: string): string {
   return join(destination, filename);
 }
 
+/**
+ * `npm pack` arguments under which stdout is the JSON alone. --ignore-scripts skips the package's `prepare` script
+ * from npm 11 on; npm 10 runs it regardless, in the foreground by default, so --foreground-scripts=false is what
+ * keeps the script's output (lefthook's sync line, in a checkout with the hooks installed) off stdout there.
+ */
+export function packArguments(destination: string): string[] {
+  return [
+    "pack",
+    "--json",
+    "--ignore-scripts",
+    "--foreground-scripts=false",
+    "--pack-destination",
+    destination,
+  ];
+}
+
 async function main(): Promise<void> {
   run("bun", ["run", "build:schema"], REPO_ROOT);
   run("bun", ["run", "build:lib"], REPO_ROOT);
   run("bun", ["run", "lint:package"], REPO_ROOT);
   await withSmokeDirs("gsac-smoke-", ({ pack, consumer }) => {
-    // --ignore-scripts keeps the prepare hook's output out of the JSON stdout.
-    const tarball = packedTarball(
-      capture("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", pack], REPO_ROOT),
-      pack,
-    );
+    const tarball = packedTarball(capture("npm", packArguments(pack), REPO_ROOT), pack);
     writeFileSync(
       join(consumer, "package.json"),
       `${JSON.stringify({ name: "smoke-consumer", private: true, type: "module" }, null, 2)}\n`,
@@ -220,11 +216,6 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  try {
-    await main();
-  } catch (error) {
-    // The failing command already streamed its own output; one line names it.
-    console.error(`package smoke: ${error instanceof Error ? error.message : String(error)}`);
-    process.exit(1);
-  }
+  // The failing command already streamed its own output; the runner's one line names it.
+  await runMain("package-smoke", main);
 }

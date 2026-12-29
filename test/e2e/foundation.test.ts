@@ -16,7 +16,7 @@ import {
   TOKEN_USER_LOGIN,
   VIOLATION_PREFIX,
 } from "./constants.js";
-import { mulberry32, Rng } from "./prng.js";
+import { mulberry32, Rng } from "./generators/prng.js";
 import {
   collectYmlFiles,
   loadScenarios,
@@ -24,7 +24,7 @@ import {
   parseScenario,
   type Scenario,
   scenarioRoots,
-} from "./schema.js";
+} from "./scenario.js";
 
 describe("prng", () => {
   test("mulberry32 is deterministic for a seed", () => {
@@ -135,6 +135,11 @@ describe("scenario schema", () => {
       "an unknown expect key, as a bare unrecognized-key issue",
       { name: "x", settings: {}, expect: { exit_code: 0, bogus: true } },
       /expect: Unrecognized key: "bogus"$/m,
+    ],
+    [
+      "a tiers list, which no runner ever honored",
+      { name: "x", settings: {}, tiers: ["live"], expect: { exit_code: 0 } },
+      /Unrecognized key: "tiers"$/m,
     ],
   ])("rejects %s", (_label, raw, refusal) => {
     expect(() => parseScenario(raw, "refused.yml")).toThrow(refusal);

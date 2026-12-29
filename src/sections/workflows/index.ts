@@ -5,21 +5,17 @@
 
 import type { Result } from "neverthrow";
 import { z } from "zod";
+import { listEntries } from "../contract/declared.js";
+import { valueDrift } from "../contract/drift.js";
 import type { EndpointDecl } from "../contract/endpoints.js";
 import type { SectionFailure } from "../contract/errors.js";
+import { identifiedBy } from "../contract/keyed-list.js";
 import { liveByIdentity, liveIdentity } from "../contract/live.js";
-import {
-  identifiedBy,
-  listEntries,
-  loosen,
-  type SectionMeta,
-  type SectionModule,
-  type SectionSnapshot,
-  valueDrift,
-} from "../contract/module.js";
+import type { SectionMeta, SectionModule, SectionSnapshot } from "../contract/module.js";
 import type { SectionPermission } from "../contract/permissions.js";
+import type { EnvelopedItem, Pinned } from "../contract/pin.js";
 import type { PlannedOp, SectionPlan } from "../contract/plan.js";
-import { layeredList } from "../shared/schema-helpers.js";
+import { layeredList, routed } from "../shared/schema-helpers.js";
 import { WorkflowsConfig } from "./schema.js";
 
 const LiveWorkflow = z.looseObject({
@@ -29,9 +25,19 @@ const LiveWorkflow = z.looseObject({
 });
 type LiveWorkflow = z.infer<typeof LiveWorkflow>;
 
+type _LiveWorkflowPin = Pinned<
+  typeof LiveWorkflow,
+  EnvelopedItem<typeof ENDPOINTS.list, "workflows">
+>;
+
 /** A declared path as GitHub lists it: a bare file name lives under .github/workflows/. */
 function workflowPath(declared: string): string {
   return declared.includes("/") ? declared : `.github/workflows/${declared}`;
+}
+
+/** Every disabled_* live state is "disabled": the effective state plan() compares and snapshot() reads back. */
+function effectiveState(workflow: LiveWorkflow): "active" | "disabled" {
+  return workflow.state === "active" ? "active" : "disabled";
 }
 
 /**
@@ -75,7 +81,7 @@ export const workflowsSection = {
   undeclaredDefault: "untouched",
   permission,
   endpoints: ENDPOINTS,
-  shape: loosen(layeredList(WorkflowsConfig)),
+  shape: routed(layeredList(WorkflowsConfig)),
   // The enable/disable PUTs carry no body at all, so an extra key can only be a typo that would silently do nothing.
   closedSurface: {
     known: { path: true, state: true },
@@ -97,7 +103,7 @@ export const workflowsSection = {
             );
             continue;
           }
-          const liveState = match.state === "active" ? "active" : "disabled";
+          const liveState = effectiveState(match);
           if (liveState === workflow.state) {
             continue;
           }
@@ -122,8 +128,7 @@ export const workflowsSection = {
         return plan;
       });
   },
-  // Every disabled_* live state reads back as "disabled", the effective state apply compares; a
-  // "deleted" workflow has no file and would only plan as unfixable drift, so it is left out.
+  // A "deleted" workflow has no file and would only plan as unfixable drift, so it is left out.
   async snapshot(ctx) {
     return ctx.read.list
       .listAllEnveloped("workflows", LiveWorkflow)
@@ -134,10 +139,7 @@ export const workflowsSection = {
           return { value: undefined, notes: [] };
         }
         return {
-          value: present.map((w) => ({
-            path: w.path,
-            state: w.state === "active" ? ("active" as const) : ("disabled" as const),
-          })),
+          value: present.map((w) => ({ path: w.path, state: effectiveState(w) })),
           notes: [],
         };
       });

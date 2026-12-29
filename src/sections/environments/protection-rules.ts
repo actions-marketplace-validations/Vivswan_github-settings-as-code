@@ -1,35 +1,33 @@
+/**
+ * The nested `deployment_protection_rules` key: the GitHub Apps enabled as deployment gates on an environment,
+ * matched by App slug. An undeclared gate is kept by default, and a declared App that is not installed is refused
+ * before any rule is enabled: nothing this section may call can install one.
+ */
+
 import { err, ok, Result, safeTry } from "neverthrow";
 import { z } from "zod";
 import type { UndeclaredPolicy } from "../../types.js";
+import { type DeclaredIssue, duplicateFieldIssues } from "../contract/declared.js";
+import { missingDrift, undeclaredDrift, undeclaredNote } from "../contract/drift.js";
 import { type SectionFailure, sectionFailure } from "../contract/errors.js";
 import { liveByIdentity, liveIdentity } from "../contract/live.js";
-import {
-  type DeclaredIssue,
-  duplicateFieldIssues,
-  missingDrift,
-  type SectionMeta,
-  undeclaredDrift,
-  undeclaredNote,
-} from "../contract/module.js";
+import type { SectionMeta } from "../contract/module.js";
+import type { Body, EnvelopedItem, Pinned } from "../contract/pin.js";
 import type { Read } from "../contract/plan.js";
-import { type EnvironmentsRestContext, unreconcilable } from "./endpoints.js";
+import { type ENDPOINTS, type EnvironmentsRestContext, unreconcilable } from "./endpoints.js";
 import type { NestedPlan } from "./nested.js";
 import type { DeploymentProtectionRuleConfig } from "./schema.js";
 
-// "keep" for a security reason: Apps can enable themselves as deployment gates, and silently
-// disabling a gate the file never named would weaken a protection nobody asked to weaken.
+/** "keep" for a security reason: Apps can enable themselves as deployment gates, and silently disabling a gate the file never named would weaken a protection nobody asked to weaken. */
 export const PROTECTION_RULES_DEFAULT_POLICY: UndeclaredPolicy = "keep";
 
-/**
- * The endpoint documents enabled rules only, so presence is the enablement signal; `enabled` is
- * read as a belt over that, since a rule the API ever reported disabled must not satisfy a declared
- * gate. An enabled rule without an App slug fails loudly: it has no identity to reconcile by.
- */
+// Presence is the enablement signal (the endpoint documents enabled rules only); `enabled` is read as a belt over it, since a rule the API ever reported disabled must not satisfy a declared gate.
 const LiveProtectionRule = z.looseObject({
   id: z.number().optional(),
   enabled: z.boolean().optional(),
   app: z.looseObject({ id: z.number().optional(), slug: z.string().optional() }).optional(),
 });
+
 type LiveProtectionRule = z.infer<typeof LiveProtectionRule>;
 
 const RULE = { list: "deployment protection rule", entry: "rule" };
@@ -50,14 +48,15 @@ function liveRuleId(rule: LiveProtectionRule, envName: string): Result<string, S
   return ok(String(rule.id));
 }
 
-/**
- * A single call(), NOT listAllEnveloped: this endpoint documents no page/per_page parameters, so
- * the page loop would append a query GitHub never specified. Both envelope keys are optional in the
- * spec, so an ABSENT list reads as empty, while a PRESENT off-shape value fails loudly at the port.
- */
+// Read by a single call(), not listAllEnveloped: the endpoint documents no page parameters, so a page loop would append a query GitHub never specified.
 const LiveProtectionRules = z
   .looseObject({ custom_deployment_protection_rules: z.array(LiveProtectionRule).optional() })
   .nullable();
+
+type _LiveProtectionRulesPin = Pinned<
+  typeof LiveProtectionRules,
+  Body<typeof ENDPOINTS.listProtectionRules>
+>;
 
 export function listProtectionRules(
   ctx: EnvironmentsRestContext,
@@ -95,6 +94,14 @@ function resolveIntegrationId(
 
 const LiveProtectionRuleApp = z.looseObject({ id: z.number(), slug: z.string() });
 type LiveProtectionRuleApp = z.infer<typeof LiveProtectionRuleApp>;
+
+type _LiveProtectionRuleAppPin = Pinned<
+  typeof LiveProtectionRuleApp,
+  EnvelopedItem<
+    typeof ENDPOINTS.listProtectionRuleApps,
+    "available_custom_deployment_protection_rule_integrations"
+  >
+>;
 
 /**
  * The Apps available to an environment, by slug, under the duplicate-live guard. An App without a

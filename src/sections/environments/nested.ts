@@ -1,29 +1,32 @@
+/**
+ * The plan half of the nested seam: an environment's sub-resource lists (variables, secrets, branch policies,
+ * protection rules), each split off the PUT body and planned through its own planner after the PUT. Each key states
+ * its own undeclared default, since the section's "untouched" describes sibling environments, not the resources
+ * inside one. An environment the run creates lists nothing, so every entry plans as a create.
+ */
+
 import { ok, okAsync, type Result } from "neverthrow";
 import { z } from "zod";
 import type { MustBeNever, UndeclaredPolicy, UndeclaredPolicyList } from "../../types.js";
+import { type DeclaredIssue, declaredEntries, type EntryOf } from "../contract/declared.js";
+import { undeclaredPolicy } from "../contract/drift.js";
 import type { SectionFailure } from "../contract/errors.js";
-import {
-  type DeclaredIssue,
-  declaredEntries,
-  type EntryOf,
-  type SectionMeta,
-  undeclaredPolicy,
-} from "../contract/module.js";
+import type { SectionMeta } from "../contract/module.js";
+import type { EnvelopedItem, Pinned } from "../contract/pin.js";
 import type { Read } from "../contract/plan.js";
+import { duplicateNameIssues } from "../shared/secrets-and-variables/named-scope.js";
 import {
-  duplicateSecretNameIssues,
   LiveSecretName,
   planSecrets,
   type SecretsPlanScope,
   secretOps,
-} from "../shared/secrets-engine.js";
+} from "../shared/secrets-and-variables/secrets-engine.js";
 import {
-  duplicateVariableNameIssues,
   LiveVariable,
   planVariables,
   type VariablesPlanScope,
   variableOps,
-} from "../shared/variables-engine.js";
+} from "../shared/secrets-and-variables/variables-engine.js";
 import {
   BRANCH_POLICIES_DEFAULT_POLICY,
   duplicateBranchPolicyIssues,
@@ -43,16 +46,14 @@ import type {
   EnvironmentVariableConfig,
 } from "./schema.js";
 
-/**
- * Stripped from the environment PUT body by splitEntry; each plans as its own sub-resource after
- * the PUT, so none can leak into the PUT payload or the environment diff.
- */
+/** Stripped from the environment PUT body by splitEntry and planned as sub-resources after the PUT, so no nested list leaks into the PUT payload or the environment diff. */
 export const NESTED_KEYS = [
   "variables",
   "secrets",
   "deployment_branch_policies",
   "deployment_protection_rules",
 ] as const satisfies readonly (keyof EnvironmentConfig)[];
+
 export type NestedKey = (typeof NESTED_KEYS)[number];
 
 type NestedDeclared = { [K in NestedKey]: NonNullable<EnvironmentConfig[K]> };
@@ -84,28 +85,22 @@ export interface NestedPlan {
  * properties strictly, so a planner paired with the wrong key's entry type is a compile error.
  */
 interface NestedPlanner<K extends NestedKey> {
-  /**
-   * The policy for live sub-resources the declared list omits. The section-level "untouched"
-   * default describes sibling environments, not the resources inside one, so each key states its own.
-   */
+  /** The section's "untouched" default describes sibling environments, not the resources inside one, so each key states its own policy for the live sub-resources its list omits. */
   defaultPolicy: UndeclaredPolicy;
-  /**
-   * Beside a declared environment that does not exist yet: its sub-resources cannot be listed,
-   * so every entry plans as a create against an empty environment.
-   */
+
+  /** Beside a declared environment that does not exist yet, whose sub-resources cannot be listed, so every entry plans as a create. */
   missingNote: (envName: string) => string;
+
   /** The list's file-only checks (two entries naming one resource), run by the section's validate hook; plan() trusts them. */
   validate: (entries: readonly NestedEntry<K>[], envName: string) => readonly DeclaredIssue[];
+
+  /** liveEnv is undefined for an environment the plan creates: its sub-resources 404 until the PUT lands, so the planner reads nothing and plans every entry as a create. */
   plan: (
     ctx: EnvironmentsRestContext,
     section: SectionMeta,
     envName: string,
     policy: UndeclaredPolicy,
     entries: readonly NestedEntry<K>[],
-    /**
-     * undefined for an environment the plan creates: its sub-resources 404 until the PUT lands,
-     * so the planner reads nothing and plans every entry as a create.
-     */
     liveEnv: LiveEnvironmentBody | undefined,
   ) => Promise<Result<NestedPlan, SectionFailure>>;
 }
@@ -118,7 +113,7 @@ const NESTED_PLANNERS: { [K in NestedKey]: NestedPlanner<K> } = {
     missingNote: (envName) =>
       `environments[${envName}].variables: not verifiable while the environment is missing; apply will create the environment and reconcile the declared variables`,
     validate: (entries, envName) =>
-      duplicateVariableNameIssues(entries, `variable of the "${envName}" environment`),
+      duplicateNameIssues(entries, `variable of the "${envName}" environment`),
     plan: planEnvironmentVariables,
   },
   secrets: {
@@ -128,7 +123,7 @@ const NESTED_PLANNERS: { [K in NestedKey]: NestedPlanner<K> } = {
     missingNote: (envName) =>
       `environments[${envName}].secrets: not verifiable while the environment is missing; apply will create the environment and reconcile the declared secrets`,
     validate: (entries, envName) =>
-      duplicateSecretNameIssues(entries, `secret of the "${envName}" environment`),
+      duplicateNameIssues(entries, `secret of the "${envName}" environment`),
     plan: planEnvironmentSecrets,
   },
   deployment_branch_policies: {
@@ -150,7 +145,7 @@ const NESTED_PLANNERS: { [K in NestedKey]: NestedPlanner<K> } = {
 /**
  * The policy a validated document carries on the nested wrapper is the resolved one (the wrapper's own, else the
  * file's `_undeclared`, else the run's `undeclared` input, else this table's default, resolved once in
- * engine/layers.ts); the table default here is the last fallback and the words the drift prose uses.
+ * engine/undeclared.ts); the table default here is the last fallback and the words the drift prose uses.
  * Generic over K so the table default and the declared value stay correlated to one literal key.
  * The parameter is spelled NonNullable<EnvironmentConfig[K]>, not the identical NestedDeclared[K]:
  * tsc relates the guarded env[key] to the former directly, while the mapped-type spelling falls
@@ -207,15 +202,11 @@ export async function planNested<K extends NestedKey>(
   }));
 }
 
-/**
- * Scalars the environment PUT does not accept: splitEntry strips them beside NESTED_KEYS, and each
- * applies through its own routed operation after every PUT (pinned rides the GraphQL pin mutations).
- * The lockstep types pin this list to EnvironmentRoutedScalars, where schema.ts declares routed-ness;
- * a routed scalar declared on EnvironmentConfig itself would ride the PUT body unnoticed.
- */
+// Stripped from the PUT body beside NESTED_KEYS and applied through their own routed operations after every PUT; the lockstep types below hold the list equal to EnvironmentRoutedScalars, where schema.ts declares routed-ness.
 const ROUTED_SCALAR_KEYS = [
   "pinned",
 ] as const satisfies readonly (keyof EnvironmentRoutedScalars)[];
+
 type RoutedScalarKey = (typeof ROUTED_SCALAR_KEYS)[number];
 type _RoutedScalarsComplete = MustBeNever<Exclude<keyof EnvironmentRoutedScalars, RoutedScalarKey>>;
 type _RoutedScalarsSound = MustBeNever<Exclude<RoutedScalarKey, keyof EnvironmentRoutedScalars>>;
@@ -223,8 +214,11 @@ type _RoutedScalarsSound = MustBeNever<Exclude<RoutedScalarKey, keyof Environmen
 // A key in both strip lists would be claimed by whichever loop ran first and never reach the other's handling.
 type _StripListsDisjoint = MustBeNever<Extract<NestedKey, RoutedScalarKey>>;
 
+/** What rides the environment PUT body: the entry minus its name, the nested lists, and the routed scalars. */
+export type EnvironmentSettings = Omit<EnvironmentConfig, "name" | NestedKey | RoutedScalarKey>;
+
 export function splitEntry(env: EnvironmentConfig): {
-  settings: Record<string, unknown>;
+  settings: EnvironmentSettings;
   nested: Pick<EnvironmentConfig, NestedKey>;
   routed: Pick<EnvironmentConfig, RoutedScalarKey>;
 } {
@@ -243,8 +237,13 @@ export function splitEntry(env: EnvironmentConfig): {
       delete settings[key];
     }
   }
-  return { settings: settings as Record<string, unknown>, nested, routed };
+  return { settings, nested, routed };
 }
+
+type _LiveVariablePin = Pinned<
+  typeof LiveVariable,
+  EnvelopedItem<typeof ENDPOINTS.listVariables, "variables">
+>;
 
 /** One environment's live Actions variables. */
 export function listEnvironmentVariables(
@@ -303,6 +302,11 @@ async function planEnvironmentVariables(
     })
   ).map((planned) => ({ ops: planned.ops, notes: planned.notes }));
 }
+
+type _LiveSecretNamePin = Pinned<
+  typeof LiveSecretName,
+  EnvelopedItem<typeof ENDPOINTS.listSecrets, "secrets">
+>;
 
 /** One environment's live Actions secret names (GitHub never lists values). */
 export function listEnvironmentSecrets(

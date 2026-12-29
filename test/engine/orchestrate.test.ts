@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { err, ok } from "neverthrow";
 
+import { unkeyedRemovalNote } from "../../src/engine/directives.js";
+import { standaloneView } from "../../src/engine/layers.js";
 import {
   preflightProbe,
   type RepoRunOptions,
@@ -10,6 +12,7 @@ import {
   validateSettingsDoc,
 } from "../../src/engine/orchestrate.js";
 import { SectionSelection } from "../../src/engine/section-selection.js";
+import { publicDetail, redactedChannel } from "../../src/flows/redact.js";
 import { silentIo } from "../../src/io.js";
 import {
   describeProblem,
@@ -19,6 +22,7 @@ import {
   unknownSectionsIssue,
 } from "../../src/problem.js";
 import { SECTION_KEYS, type SettingsFile } from "../../src/schema.js";
+import { sectionFailure } from "../../src/sections/contract/errors.js";
 import type { SectionModule } from "../../src/sections/contract/module.js";
 import type { SectionPlan } from "../../src/sections/contract/plan.js";
 import { interactionLimitsSection } from "../../src/sections/interaction_limits/index.js";
@@ -297,6 +301,31 @@ describe("validateSettingsDoc secret references", () => {
 });
 
 describe("validateSettingsDoc", () => {
+  const TEAM_ACTOR = { actor_id: 1, actor_type: "Team", bypass_mode: "always" };
+
+  /** One ruleset holding the given fields, as a document. */
+  const ruleset = (fields: Record<string, unknown>) => ({
+    rulesets: [{ name: "r", target: "branch", enforcement: "active", ...fields }],
+  });
+
+  /** One ruleset whose pull_request rule holds the given parameters beside the required ones. */
+  const pullRequestRuleset = (parameters: Record<string, unknown>) =>
+    ruleset({
+      rules: [
+        {
+          type: "pull_request",
+          parameters: {
+            dismiss_stale_reviews_on_push: false,
+            require_code_owner_review: false,
+            require_last_push_approval: false,
+            required_approving_review_count: 1,
+            required_review_thread_resolution: false,
+            ...parameters,
+          },
+        },
+      ],
+    });
+
   test("unknown top-level keys are one collected line naming the known sections", () => {
     const { io } = captureIo();
     expect(validateSettingsDoc({ labls: [] }, "repos/x.yml", SectionSelection.ALL, io)).toEqual(
@@ -339,6 +368,31 @@ describe("validateSettingsDoc", () => {
         io,
       ).isOk(),
     ).toBe(true);
+  });
+
+  // Nothing folds a single document, so nothing read the value: `_layering: union` ran silently, while mode: render refused the same file as a layer.
+  test.each<[what: string, value: unknown, got: string]>([
+    ["a string outside its values", "union", "a string that is none of them"],
+    ["null", null, "null"],
+  ])(
+    "a single document's top-level _layering that is %s draws one warning naming the values, and the document still validates",
+    (_what, value, got) => {
+      const { io, annotations } = captureIo();
+      const doc = { _layering: value, labels: [{ name: "bug" }] };
+      expect(validateSettingsDoc(doc, "s.yml", SectionSelection.ALL, io).isOk()).toBe(true);
+      expect(annotations).toEqual([
+        `warning: s.yml: _layering must be one of "replace", "shallow", "deep"; got ${got}. ` +
+          "A single document is not folded, so the directive is not read and the run goes on; mode: render refuses this file as a layer. " +
+          "Write one of the values, or remove the key; the next major version refuses it here too",
+      ]);
+    },
+  );
+
+  test("control: a top-level _layering of the set is the file's directive as a layer, so a single document carries it without a warning", () => {
+    const { io, annotations } = captureIo();
+    const doc = { _layering: "shallow", labels: [{ name: "bug" }] };
+    expect(validateSettingsDoc(doc, "s.yml", SectionSelection.ALL, io).isOk()).toBe(true);
+    expect(annotations).toEqual([]);
   });
 
   // Each of these once stopped the run alone, so a file with all three took three runs to fix.
@@ -492,6 +546,224 @@ describe("validateSettingsDoc", () => {
       );
     },
   );
+
+  // The class the removal walk passed over: a list of mappings the registry does not key. The marker removes nothing
+  // there, and it rode to GitHub as a field named _remove with nothing said.
+  test("the warning for a marker no list keys says what becomes of it and the fix, and the validated document keeps the entry as written", () => {
+    const { io, annotations } = captureIo();
+    const doc = ruleset({ bypass_actors: [{ ...TEAM_ACTOR, _remove: true }] });
+    const validated = validateSettingsDoc(doc, "s.yml", SectionSelection.ALL, io);
+    expect(annotations).toEqual([
+      "warning: s.yml: rulesets[0].bypass_actors[0]._remove: _remove belongs on an entry of a keyed list, and this list is not keyed, so it removes nothing and passes through as a field of the entry. Remove the key; the next major version refuses it",
+    ]);
+    expect(JSON.stringify(validated._unsafeUnwrap())).toContain(
+      '"bypass_actors":[{"actor_id":1,"actor_type":"Team","bypass_mode":"always","_remove":true}]',
+    );
+  });
+
+  // The rest of the class, one list each: the same warning by its own path.
+  test.each<[list: string, doc: Record<string, unknown>, site: string]>([
+    [
+      "a rule's required_status_checks, below a nested keyed entry",
+      ruleset({
+        rules: [
+          {
+            type: "required_status_checks",
+            parameters: {
+              strict_required_status_checks_policy: false,
+              required_status_checks: [{ context: "ci", _remove: true }],
+            },
+          },
+        ],
+      }),
+      "rulesets[0].rules[0].parameters.required_status_checks[0]._remove",
+    ],
+    [
+      "a rule's workflows",
+      ruleset({
+        rules: [
+          {
+            type: "workflows",
+            parameters: { workflows: [{ path: "ci.yml", repository_id: 1, _remove: true }] },
+          },
+        ],
+      }),
+      "rulesets[0].rules[0].parameters.workflows[0]._remove",
+    ],
+    [
+      "a rule's code_scanning_tools",
+      ruleset({
+        rules: [
+          {
+            type: "code_scanning",
+            parameters: {
+              code_scanning_tools: [
+                {
+                  tool: "CodeQL",
+                  alerts_threshold: "errors",
+                  security_alerts_threshold: "high_or_higher",
+                  _remove: true,
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      "rulesets[0].rules[0].parameters.code_scanning_tools[0]._remove",
+    ],
+    [
+      "a pull_request rule's required_reviewers",
+      pullRequestRuleset({
+        required_reviewers: [
+          {
+            file_patterns: ["*.ts"],
+            minimum_approvals: 1,
+            reviewer: { id: 1, type: "Team" },
+            _remove: true,
+          },
+        ],
+      }),
+      "rulesets[0].rules[0].parameters.required_reviewers[0]._remove",
+    ],
+    [
+      "a pull_request rule's dismissal_restriction.allowed_actors",
+      pullRequestRuleset({
+        dismissal_restriction: {
+          enabled: true,
+          allowed_actors: [{ id: 1, type: "Team", _remove: true }],
+        },
+      }),
+      "rulesets[0].rules[0].parameters.dismissal_restriction.allowed_actors[0]._remove",
+    ],
+    [
+      "a mapping section's list",
+      {
+        check_suite_preferences: {
+          auto_trigger_checks: [{ app_id: 1, setting: true, _remove: true }],
+        },
+      },
+      "check_suite_preferences.auto_trigger_checks[0]._remove",
+    ],
+    [
+      "a list under a passthrough key",
+      { repository: { custom_list: [{ a: 1, _remove: true }] } },
+      "repository.custom_list[0]._remove",
+    ],
+    [
+      "a list of a wrapper's entry, spelled through .entries, the marker's value unjudged",
+      {
+        rulesets: {
+          entries: ruleset({ bypass_actors: [{ ...TEAM_ACTOR, _remove: "yes" }] }).rulesets,
+        },
+      },
+      "rulesets.entries[0].bypass_actors[0]._remove",
+    ],
+  ])(
+    "_remove on an entry of %s draws a warning naming its path, and the entry stays as written",
+    (_list, doc, site) => {
+      const { io, annotations } = captureIo();
+      const validated = validateSettingsDoc(doc, "s.yml", SectionSelection.ALL, io);
+      expect(annotations).toEqual([`warning: ${unkeyedRemovalNote("s.yml", site)}`]);
+      expect(JSON.stringify(validated._unsafeUnwrap())).toContain('"_remove":');
+    },
+  );
+
+  // The warnings speak of a document that runs. Beside a refusal the marker's one said "passes through" of a key a
+  // closed shape had just refused, and promised for the next major what this run already did.
+  test.each<[what: string, doc: Record<string, unknown>, issue: string | RegExp]>([
+    [
+      "a closed entry shape names the marker itself",
+      {
+        branches: [
+          {
+            name: "main",
+            protection: {
+              required_status_checks: { strict: true, checks: [{ context: "ci", _remove: true }] },
+            },
+          },
+        ],
+      },
+      /^branches\[0\]\.protection\.required_status_checks\.checks\[0\]: .* remove "_remove"$/,
+    ],
+    [
+      "a keyed removal stops it, a bad top-level _layering beside it",
+      {
+        _layering: "union",
+        rulesets: [
+          { name: "old", _remove: true },
+          ...ruleset({ bypass_actors: [{ ...TEAM_ACTOR, _remove: true }] }).rulesets,
+        ],
+      },
+      singleDocumentRemovalIssue("rulesets[0]._remove"),
+    ],
+  ])(
+    "a refused document draws no warning for a directive nothing reads: %s",
+    (_what, doc, issue) => {
+      const { io, annotations } = captureIo();
+      expect(validateSettingsDoc(doc, "s.yml", SectionSelection.ALL, io)).toEqual(
+        err({
+          code: "settings-malformed-sections",
+          source: "s.yml",
+          issues: [typeof issue === "string" ? issue : expect.stringMatching(issue)],
+        }),
+      );
+      expect(annotations).toEqual([]);
+    },
+  );
+
+  // The way back reads a path's steps, so a key that only looks like one must not be read as one: unquoted, the
+  // `[0]` of the key below was renumbered with the rules list the removal shifted.
+  test("a passthrough key spelled like a list step is quoted in the path a warning names, as an issue's is, so a removal in the list it resembles never renumbers it", () => {
+    const { io, annotations } = captureIo();
+    const view = standaloneView(
+      ruleset({
+        rules: [{ type: "creation", _remove: true }, { type: "deletion" }],
+        "rules[0]": [{ _remove: true }],
+      }),
+    );
+    const options = { asWritten: view.asWritten };
+    expect(
+      validateSettingsDoc(view.doc, "repo.yml", SectionSelection.ALL, io, options).isOk(),
+    ).toBe(true);
+    expect(annotations).toEqual([
+      `warning: ${unkeyedRemovalNote("repo.yml", 'rulesets[0]["rules[0]"][0]._remove')}`,
+    ]);
+  });
+
+  // A layer is judged as its standalone view, the keyed removals gone, so the view's index is not the file's; the
+  // wrapper form is the one whose path the way back reads through .entries.
+  test("a layer's view hands over its way back, so a warning names the wrapper's entry by its index in the layer as written", () => {
+    const { io, annotations } = captureIo();
+    const view = standaloneView({
+      rulesets: {
+        entries: [
+          { name: "old", _remove: true },
+          ...ruleset({ bypass_actors: [{ ...TEAM_ACTOR, _remove: true }] }).rulesets,
+        ],
+      },
+    });
+    const options = { asWritten: view.asWritten };
+    expect(
+      validateSettingsDoc(view.doc, "repo.yml", SectionSelection.ALL, io, options).isOk(),
+    ).toBe(true);
+    expect(annotations).toEqual([
+      `warning: ${unkeyedRemovalNote("repo.yml", "rulesets.entries[1].bypass_actors[0]._remove")}`,
+    ]);
+  });
+
+  test("control: a cyclic passthrough value still ends in the boundary's refusal, since the marker walk does not follow a cycle", () => {
+    const loop: Record<string, unknown> = { list: [] };
+    (loop.list as unknown[]).push(loop);
+    expect(
+      validateSettingsDoc({ repository: { loop } }, "s.yml", SectionSelection.ALL, silentIo()),
+    ).toEqual(
+      err({
+        code: "settings-malformed-sections",
+        source: "s.yml",
+        issues: [expect.stringContaining("refers back to one of its own containers")],
+      }),
+    );
+  });
 
   test("a list whose named property shadows a method is refused by the plainness check, never met by the removal walk", () => {
     // The walk for removals runs on the raw document, before the shapes; calling the list's own forEach would throw here.
@@ -668,9 +940,7 @@ describe("runForRepo plan sections", () => {
       },
     ]);
     expect(annotations).toEqual([
-      expect.stringMatching(
-        /^notice: workflows: workflows\[missing\.yml\]: declared in the settings file/,
-      ),
+      expect.stringMatching(/^notice: workflows\[missing\.yml\]: declared in the settings file/),
     ]);
   });
 
@@ -713,7 +983,7 @@ describe("runForRepo plan sections", () => {
     expect(api.mutations()).toHaveLength(2);
     expect(logs).toEqual(['workflows: disabled workflow ".github/workflows/ci.yml"']);
     expect(annotations).toEqual([
-      expect.stringMatching(/^notice: workflows: workflows\[missing\.yml\]/),
+      expect.stringMatching(/^notice: workflows\[missing\.yml\]: declared in the settings file/),
       expect.stringContaining("PUT /repos/o/r/actions/workflows/2/enable: 422"),
     ]);
     expect(result.outcomes).toEqual([
@@ -737,16 +1007,13 @@ describe("runForRepo plan sections", () => {
     afterEach(() => {
       stubbed?.mockRestore();
     });
-    const stub = (section: SectionModule, ...ops: SectionPlan["ops"]) => {
+    const stubPlan = (section: SectionModule, plan: SectionPlan) => {
       // A restored spy no longer intercepts, so each test arms its own.
-      stubbed = spyOn(section, "plan").mockResolvedValue(
-        ok({
-          ops: ops as never,
-          notes: [],
-          drift: [],
-        }),
-      );
+      stubbed?.mockRestore();
+      stubbed = spyOn(section, "plan").mockResolvedValue(ok(plan as never));
     };
+    const stub = (section: SectionModule, ...ops: SectionPlan["ops"]) =>
+      stubPlan(section, { ops, notes: [], drift: [] });
     const disabling = (workflowId: string): SectionPlan["ops"][number] => ({
       role: "disable",
       params: { workflow_id: workflowId },
@@ -870,6 +1137,143 @@ describe("runForRepo plan sections", () => {
       expect(result.outcomes).toEqual([
         { key: "workflows", status: "failed", detail: [partial.slice("error: ".length)] },
       ]);
+    });
+
+    const refusing = (workflowId: string): SectionPlan["ops"][number] => ({
+      ...disabling(workflowId),
+      before: () =>
+        err(sectionFailure("refused", `workflows[${workflowId}]: not applied - refused`)),
+    });
+    const accepting = () =>
+      new MockApi({ [WORKFLOWS_LIST]: { data: live } }, { unroutedMutations: "succeed" });
+
+    test("a section's line that already leads with its key prints under that key once on every path that prefixes; any other line is prefixed", async () => {
+      // A section's own lines lead with its key (`teams: ...`, `repository.enable_git_lfs: ...`, `workflows[ci.yml]: ...`), so prefixing them again
+      // names the section twice. A longer word that merely starts with the key is not the key.
+      const NOTES = [
+        "workflows: the whole section",
+        "workflows.state: a dotted key",
+        "workflows[ci.yml]: an entry",
+        "workflows_extra: another word",
+        "plain words",
+      ];
+      const ONCE = [
+        "annotate notice: workflows: the whole section",
+        "annotate notice: workflows.state: a dotted key",
+        "annotate notice: workflows[ci.yml]: an entry",
+        "annotate notice: workflows: workflows_extra: another word",
+        "annotate notice: workflows: plain words",
+      ];
+      const keyed = { ...disabling("1"), change: "workflows[1]: disabled" };
+      for (const [mode, lines] of [
+        ["check", ["log: drift: workflows[1]: drifted"]],
+        ["apply", ["log: workflows[1]: disabled"]],
+      ] as const) {
+        stubPlan(workflowsSection, { ops: [keyed], notes: NOTES, drift: [] });
+        const { io, events } = captureIo();
+        await runForRepo(accepting(), opts({ mode, settings: drifting }), io);
+        expect(events).toEqual([...ONCE, ...lines]);
+      }
+      // Beside a failure: the notes, the change that landed first, and the failure's own line.
+      stubPlan(workflowsSection, { ops: [keyed, refusing("2")], notes: NOTES, drift: [] });
+      const { io, events } = captureIo();
+      const result = await runForRepo(accepting(), opts({ settings: drifting }), io);
+      expect(events).toEqual([
+        ...ONCE,
+        "log: workflows[1]: disabled",
+        "annotate error: workflows[2]: not applied - refused (1 request landed before this failure, so the repository is partially applied)",
+      ]);
+      expect(result.outcomes).toEqual([
+        {
+          key: "workflows",
+          status: "failed",
+          detail: [
+            ...NOTES,
+            "workflows[1]: disabled",
+            "workflows[2]: not applied - refused (1 request landed before this failure, so the repository is partially applied)",
+          ],
+        },
+      ]);
+    });
+
+    test("a failure that stops a plan says what it left unattempted: the count as a warning, each operation as a log line and a row", async () => {
+      // Without it a refused entry ends the section and every later entry's write is dropped without a word.
+      stub(
+        workflowsSection,
+        refusing("1"),
+        { ...disabling("2"), describe: "disabling workflow 2" },
+        disabling("3"),
+      );
+      const api = accepting();
+      const { io, events } = captureIo();
+      const result = await runForRepo(api, opts({ settings: drifting }), io);
+      expect(result.result).toBe("failed");
+      // The stop stays: a later operation may depend on the one that failed, so none is sent.
+      expect(api.mutations()).toEqual([]);
+      expect(events).toEqual([
+        "annotate error: workflows[1]: not applied - refused",
+        "annotate warning: workflows: 2 operations after this failure were not attempted; re-run once it is fixed",
+        "log: workflows: not attempted - disabling workflow 2",
+        "log: workflows: not attempted - workflows[3]: drifted",
+      ]);
+      expect(result.outcomes).toEqual([
+        {
+          key: "workflows",
+          status: "failed",
+          detail: [
+            "workflows[1]: not applied - refused",
+            "not attempted - disabling workflow 2",
+            "not attempted - workflows[3]: drifted",
+          ],
+        },
+      ]);
+    });
+
+    test("a denial that fails the section says what it left unattempted too; a section skipped under warn lists nothing, since the skip covers every operation", async () => {
+      const denying = () =>
+        new MockApi({
+          [WORKFLOWS_LIST]: { data: live },
+          "PUT /repos/o/r/actions/workflows/1/disable": {
+            error: { status: 403, message: "Resource not accessible", body: "" },
+          },
+        });
+      stub(workflowsSection, disabling("1"), disabling("2"));
+      const failed = captureIo();
+      const refused = await runForRepo(denying(), opts({ settings: drifting }), failed.io);
+      expect(refused.outcomes.map((o) => o.status)).toEqual(["failed"]);
+      expect(failed.events).toEqual([
+        expect.stringMatching(
+          /^annotate error: workflows: not applied - the token was denied PUT /,
+        ),
+        "annotate warning: workflows: 1 operation after this failure was not attempted; re-run once it is fixed",
+        "log: workflows: not attempted - workflows[2]: drifted",
+      ]);
+      expect(refused.outcomes[0]?.detail.at(-1)).toBe("not attempted - workflows[2]: drifted");
+      const skipped = captureIo();
+      const softened = await runForRepo(
+        denying(),
+        opts({ onMissingPermission: "warn", settings: drifting }),
+        skipped.io,
+      );
+      expect(softened.outcomes.map((o) => o.status)).toEqual(["skipped"]);
+      expect(skipped.events).toEqual([
+        expect.stringMatching(/^annotate warning: workflows: skipped - the token was denied PUT /),
+      ]);
+    });
+
+    test("a redacted target prints no unattempted line in the clear: each goes through the run's own sink, and its rows seal with the rest", async () => {
+      stub(workflowsSection, refusing("1"), {
+        ...disabling("2"),
+        describe: "disabling workflow CANARY",
+      });
+      const shown = captureIo();
+      const channel = redactedChannel(shown.io, "o/r", "private repository #1");
+      const result = await runForRepo(accepting(), opts({ settings: drifting }), channel.io);
+      // The control: the line exists, in the row and in the sealed transcript the private report is built from.
+      expect(result.outcomes[0]?.detail).toContain("not attempted - disabling workflow CANARY");
+      const sealed = channel.close({ outcomes: result.outcomes });
+      expect(shown.events).toEqual([]);
+      expect(JSON.stringify(publicDetail(sealed))).not.toMatch(/CANARY|not attempted/);
     });
   });
 

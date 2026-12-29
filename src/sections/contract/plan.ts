@@ -7,8 +7,11 @@
 import { ok, type Result, ResultAsync } from "neverthrow";
 import { z } from "zod";
 import type { RepoRef } from "../../discovery/targets.js";
-import type { ApiError, GitHubClient } from "../../github/api.js";
+import type { GitHubClient } from "../../github/api.js";
+import type { ApiError } from "../../github/api-error.js";
+import { nonPlainReason } from "../../plain-data.js";
 import type { SectionKey } from "../../schema.js";
+import type { ValidatedInput } from "./declared.js";
 import {
   type DeclaredErrorStatus,
   type EndpointDecl,
@@ -48,88 +51,88 @@ export type PlainData =
   | readonly PlainData[]
   | { readonly [key: string]: PlainData | undefined };
 
+/** The path of a non-plain value as the BUG line spells it: `(root)`, `rules[0].check`, `["a.b"].c`. */
+function renderPath(path: readonly (string | number)[]): string {
+  if (path.length === 0) {
+    return "(root)";
+  }
+  return path
+    .map((segment, index) => {
+      if (typeof segment === "number") {
+        return `[${segment}]`;
+      }
+      const bare = /^[A-Za-z_$][\w$]*$/.test(segment);
+      return bare ? `${index === 0 ? "" : "."}${segment}` : `[${JSON.stringify(segment)}]`;
+    })
+    .join("");
+}
+
+function rejectPayload(path: readonly (string | number)[], reason: string): never {
+  throw new Error(
+    `BUG: a planned payload carries a value JSON cannot carry at ${renderPath(path)}: ${reason}; request data must be plain`,
+  );
+}
+
+/** Why JSON cannot carry a node, beyond what nonPlainReason names: a non-finite number, which JSON would turn into null. */
+function nonPlainAt(node: unknown, at: "item" | "field"): string | null {
+  const reason = nonPlainReason(node, at);
+  if (reason !== null) {
+    return reason;
+  }
+  if (typeof node === "number" && !Number.isFinite(node)) {
+    return "a non-finite number, which JSON would turn into null";
+  }
+  return null;
+}
+
 /**
- * The loose schemas type a declared value `unknown`, and YAML can spell what JSON cannot (an alias cycle,
- * a tagged scalar), so this ONE walk proves plainness instead of a cast per section.
+ * The walk below one node. A YAML alias to an ancestor parses to a cycle, which JSON cannot carry (a shared alias to
+ * a sibling is fine and is visited twice), so `ancestors` holds the containers on the path down to the node.
+ */
+function requirePlain(
+  node: unknown,
+  path: readonly (string | number)[],
+  at: "item" | "field",
+  ancestors: Set<object>,
+): void {
+  const reason = nonPlainAt(node, at);
+  if (reason !== null) {
+    rejectPayload(path, reason);
+  }
+  if (node === null || typeof node !== "object") {
+    return;
+  }
+  if (ancestors.has(node)) {
+    rejectPayload(path, "a reference back to one of its own containers (a cycle)");
+  }
+  ancestors.add(node);
+  if (Array.isArray(node)) {
+    for (const [index, item] of node.entries()) {
+      requirePlain(item, [...path, index], "item", ancestors);
+    }
+  } else {
+    for (const [key, item] of Object.entries(node)) {
+      requirePlain(item, [...path, key], "field", ancestors);
+    }
+  }
+  ancestors.delete(node);
+}
+
+/**
+ * The runtime proof for a body the types cannot vouch for. A body built from declared values and literals is
+ * PlainData by type alone (PlainTyped in ./declared.ts reads the validated document's `unknown` leaves as the walk
+ * proved them), so it skips this walk; a body that erased its typing on the way to the wire comes through here.
+ * What can still reach a refusal, none of it a settings file:
+ *
+ *   a lens's wire or recreate output, typed as erased fields              -> a non-plain value of the lens's making
+ *   a secret-resolved write, rebuilt field by field from the erased view  -> the same
+ *   a library caller's getter answering differently than under the walk  -> the same, after the proof
  */
 export function plainData(value: unknown): PlainData {
-  const render = (path: readonly (string | number)[]): string =>
-    path.length === 0
-      ? "(root)"
-      : path
-          .map((segment, index) => {
-            if (typeof segment === "number") {
-              return `[${segment}]`;
-            }
-            const bare = /^[A-Za-z_$][\w$]*$/.test(segment);
-            return bare ? `${index === 0 ? "" : "."}${segment}` : `[${JSON.stringify(segment)}]`;
-          })
-          .join("");
-  const reject = (path: readonly (string | number)[], reason: string): never => {
-    throw new Error(
-      `BUG: a planned payload carries a value JSON cannot carry at ${render(path)}: ${reason}; request data must be plain`,
-    );
-  };
-  // A YAML alias to an ancestor parses to a cycle, which JSON cannot carry (a shared alias to a sibling is fine and is visited twice).
-  const ancestors = new Set<object>();
-  const plain = (node: unknown, path: readonly (string | number)[]): void => {
-    if (node === undefined || node === null || typeof node === "string") {
-      return; // an undefined object field is dropped by JSON, as a declared optional the file omits
-    }
-    if (typeof node === "boolean") {
-      return;
-    }
-    if (typeof node === "number") {
-      if (!Number.isFinite(node)) {
-        reject(path, "a non-finite number, which JSON would turn into null");
-      }
-      return;
-    }
-    if (typeof node !== "object") {
-      reject(path, `a ${typeof node}`);
-    }
-    if (ancestors.has(node)) {
-      reject(path, "a reference back to one of its own containers (a cycle)");
-    }
-    if (Object.getOwnPropertySymbols(node).length > 0) {
-      reject(path, "a symbol-keyed property, which JSON drops");
-    }
-    ancestors.add(node);
-    if (Array.isArray(node)) {
-      if (Object.getPrototypeOf(node) !== Array.prototype) {
-        reject(path, "a list of a subclass, which JSON serializes as a plain list");
-      }
-      const indices = new Set(Array.from(node.keys(), String));
-      if (Object.getOwnPropertyNames(node).some((n) => n !== "length" && !indices.has(n))) {
-        reject(path, "a list carrying named properties, which JSON drops");
-      }
-      if (Object.keys(node).length !== node.length) {
-        reject(
-          path,
-          "a list whose enumerable keys fall short of its length: a hole, which JSON renders as null, or a non-enumerable item, which JSON keeps but Object.keys skips",
-        );
-      }
-      for (const [index, item] of node.entries()) {
-        if (item === undefined) {
-          reject([...path, index], "an undefined list item, which JSON would turn into null");
-        }
-        plain(item, [...path, index]);
-      }
-    } else {
-      const proto = Object.getPrototypeOf(node);
-      if (proto !== Object.prototype && proto !== null) {
-        reject(path, "a non-plain object");
-      }
-      for (const [key, item] of Object.entries(node)) {
-        plain(item, [...path, key]);
-      }
-    }
-    ancestors.delete(node);
-  };
   if (value === undefined) {
-    reject([], "undefined, which has no JSON form");
+    rejectPayload([], "undefined, which has no JSON form");
   }
-  plain(value, []);
+  requirePlain(value, [], "field", new Set());
   return value as PlainData;
 }
 
@@ -143,14 +146,15 @@ export interface ExecTools {
   resolveSecret(reference: string): string;
 }
 
+/** What every member of a bound port is, whatever the helper takes. */
+type Helper = (...args: never[]) => unknown;
+
 /** The runtime shape of the gated ports: the token is discarded, so the gate is the type alone. */
-function gated<T extends object>(bound: T): object {
+function gated<T extends { readonly [H in keyof T]: Helper }>(bound: T): object {
   return Object.fromEntries(
-    Object.entries(bound).map(([name, helper]) => [
+    Object.entries<Helper>(bound).map(([name, helper]) => [
       name,
-      typeof helper === "function"
-        ? (_exec: ExecTools, ...args: unknown[]) => helper(...args)
-        : helper,
+      (_exec: ExecTools, ...args: never[]) => helper(...args),
     ]),
   );
 }
@@ -342,7 +346,6 @@ export interface PlanContext<
   K extends SectionKey = SectionKey,
 > {
   readonly section: K;
-  /** The target repository, parsed once at the boundary (see RepoRef). */
   readonly repo: RepoRef;
   readonly read: BoundReads<E, G>;
 }
@@ -351,12 +354,53 @@ export interface PlanContext<
  * A plan handler with its context's key brand erased: a shared handler serving several sections is
  * compared to each branded per-key signature through this (repo-secrets, repo-variables, setup-section).
  */
-export type KeyErasedPlan<P> = P extends (
+type KeyErasedPlan<P> = P extends (
   ctx: PlanContext<infer E, infer G, infer _K>,
   declared: infer D,
 ) => infer R
   ? (ctx: PlanContext<E, G>, declared: D) => R
   : never;
+
+/**
+ * One section's plan() under its own key brand, over exactly its own dictionary and declared value (the
+ * registry's exactness lockstep).
+ */
+export type KeyedPlan<K extends SectionKey, E extends EndpointDict> = (
+  ctx: PlanContext<E, GraphqlDict, K>,
+  declared: ValidatedInput<K>,
+) => Promise<Result<SectionPlan<PlannedOp<E>>, SectionFailure>>;
+
+/**
+ * The plan a factory file writes ONCE over its wide dictionary (every route the union over the sections it
+ * serves): inside the generic factory the section is unresolved, so the contract's role derivations only
+ * resolve over this view. The brand on `declared` names the section it is called as.
+ */
+export type WidePlan<Keys extends SectionKey, Wide extends EndpointDict> = <F extends Keys>(
+  ctx: PlanContext<Wide>,
+  declared: ValidatedInput<F>,
+) => Promise<Result<SectionPlan<PlannedOp<Wide>>, SectionFailure>>;
+
+type WidePlanAt<F extends SectionKey, Wide extends EndpointDict> = (
+  ctx: PlanContext<Wide>,
+  declared: ValidatedInput<F>,
+) => Promise<Result<SectionPlan<PlannedOp<Wide>>, SectionFailure>>;
+
+type Invariant<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+/**
+ * The sections whose own plan signature the wide plan is NOT, key brand aside: a factory file pins it to
+ * never, so a role the wide view carries and a section's dictionary does not (or the reverse) fails to compile
+ * there instead of losing role checking silently.
+ */
+export type PlanMisfits<
+  Keys extends SectionKey,
+  Wide extends EndpointDict,
+  Table extends { readonly [F in Keys]: Wide },
+> = {
+  [K in Keys]: Invariant<WidePlanAt<K, Wide>, KeyErasedPlan<KeyedPlan<K, Table[K]>>> extends true
+    ? never
+    : K;
+}[Keys];
 
 /** The run's on-missing-permission input: how a read the token is denied classifies. */
 export type OnMissingPermission = "fail" | "warn";
@@ -398,28 +442,19 @@ export interface SnapshotContext<
  * drift line (DriftFor), so "check reported clean while apply mutated" is unrepresentable.
  */
 export interface PlannedOpBase<D extends Justification = Justification> {
-  /**
-   * Check mode renders these; apply renders `change`.
-   *   labels[bug]: color d73a4a != live ffffff; apply will update it
-   */
+  /** Rendered by check mode (`labels[bug]: color d73a4a != live ffffff; apply will update it`); apply renders `change`. */
   readonly drift: D;
-  /**
-   * A thunk when the line depends on what the server echoed (one line or several, never none); its failure
-   * is the verification failure, reported beside the requests that landed.
-   */
+
+  /** A thunk when the line depends on what the server echoed (one line or several, never none); its failure is the verification failure, reported beside the requests that landed. */
   readonly change: string | ((response: unknown) => Result<ChangeLines, SectionFailure>);
+
   /** The operation in settings-file terms ("arming the interaction limit"), for the failure prose; the `describe` the request helpers take. */
   readonly describe?: string;
-  /**
-   * For a server-assigned value (a created environment's node id) a later operation's thunk reads from
-   * where the hook stores it. It must not render; its failure fails the operation.
-   */
+
+  /** Stores a server-assigned value (a created environment's node id) where a later operation's thunk reads it; it renders nothing, and its failure fails the operation. */
   readonly capture?: (response: unknown) => Result<void, SectionFailure>;
-  /**
-   * Execution-time reads before the request is sealed and issued (bypass actors' node ids, pinned ahead
-   * of the first write so a bad input fails while live state is untouched). Its failure fails the
-   * operation with its request never sent.
-   */
+
+  /** Execution-time reads ahead of the request (bypass actors' node ids, pinned before the first write so a bad input fails with live state untouched); its failure fails the operation with the request never sent. */
   readonly before?: Late<void>;
 }
 
@@ -513,7 +548,8 @@ type PlannedRestOp<E extends EndpointDict, R extends WriteRole<E>> = PlannedOpBa
 /**
  * A planned GraphQL mutation under one specific role of a literal dictionary. Always
  * drift-bearing: alwaysRewrite is a REST endpoint declaration and no GraphQL mutation writes
- * a value it cannot read back, so none is unconditional by contract.
+ * a value it cannot read back, so none is unconditional by contract. Tolerance is by HTTP status,
+ * which a GraphQL rejection has none of, so `tolerate` is never.
  */
 type PlannedGraphqlOp<G extends GraphqlDict, R extends GraphqlWriteRole<G>> = PlannedOpBase<
   readonly [string, ...string[]]
@@ -523,7 +559,6 @@ type PlannedGraphqlOp<G extends GraphqlDict, R extends GraphqlWriteRole<G>> = Pl
   readonly params?: never;
   readonly query?: never;
   readonly payload?: never;
-  /** Tolerance is by HTTP status, which a GraphQL rejection has none of. */
   readonly tolerate?: never;
 };
 
@@ -610,8 +645,7 @@ function boundReads<E extends EndpointDict, G extends GraphqlDict>(
   api: GitHubClient,
   repo: RepoRef,
 ): BoundReads<E, G> {
-  // Reads are the check arm's whole capability, so that is the arm the helpers get.
-  const ctx: SectionContext = { api, repo, check: true };
+  const ctx: SectionContext = { api, repo };
   const port: Record<string, object> = {};
   for (const [role, declaration] of Object.entries(meta.endpoints)) {
     if (endpointMethod(declaration.route) !== "GET") {
@@ -685,11 +719,7 @@ function boundReads<E extends EndpointDict, G extends GraphqlDict>(
   return Object.freeze(port) as BoundReads<E, G>;
 }
 
-/**
- * The client each context was minted over. A gate composed at the registry door (owner.ts) reads it
- * to share one probe across the sections of a run; the registry is private, so the port itself
- * stays the only thing a section body can reach.
- */
+/** The client each context was minted over; the owner gate (owner.ts) reads it to share one probe across a run's sections, while the port stays the only thing a section body can reach. */
 const clients = new WeakMap<PlanContext, GitHubClient>();
 
 /** The client a context reads through; a context not minted by planContext() or snapshotContext() is a BUG. */

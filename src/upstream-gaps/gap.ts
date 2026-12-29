@@ -1,19 +1,17 @@
-/** Each gap lives in its own sibling file; the generated index.ts aggregates them (bun .github/scripts/gen-gaps-index.ts). */
+/** Each gap lives in its own sibling file; the generated src/generated/upstream-gaps.ts aggregates them (bun run build:gaps-index). */
 
 import type { Endpoints } from "@octokit/types";
 
 /**
- * Routes the pinned @octokit/types does not carry yet. The gap file carries a MustBeNever tripwire that
+ * Routes the pinned @octokit/types does not carry yet. The gap file carries an OctokitLacks tripwire that
  * fails typecheck when octokit ships a route; the graduate script then deletes the file
- * (documentedInSpec: true) or rewrites it spec-only (documentedInSpec: false).
+ * (documentedInSpec: true) or rewrites it spec-only (documentedInSpec: false). `documentedInSpec` is false
+ * only for features GitHub's OpenAPI descriptor ALSO lags; those are excluded from the descriptor slice the
+ * e2e validator loads and exempted from its unknown-route check via UNDOCUMENTED_ROUTES.
  */
 export interface OctokitGap<R extends string = string> {
   readonly kind: "octokit";
   readonly routes: readonly [R, ...R[]];
-  /**
-   * False only for features GitHub's OpenAPI descriptor ALSO lags; those are excluded from the descriptor
-   * slice the e2e validator loads and exempted from its unknown-route check via UNDOCUMENTED_ROUTES.
-   */
   readonly documentedInSpec: boolean;
 }
 
@@ -43,12 +41,24 @@ export type UpstreamGap<R extends string = string> =
   | SpecOnlyGap<R>
   | GraphqlSchemaGap;
 
-/** `const G` preserves the routes tuple's literals, so index.ts derives SupplementalRoute as a literal union. */
+/** `const G` preserves the routes tuple's literals, so the generated index derives SupplementalRoute as a literal union. */
 export function defineGap<const G extends Omit<OctokitGap, "kind">>(
   gap: G,
 ): G & { readonly kind: "octokit" } {
   return { ...gap, kind: "octokit" };
 }
+
+/**
+ * The tripwire a defineGap file declares over its own GAP: `type _X = OctokitLacks<typeof GAP>`. The constraint
+ * admits only routes the pinned @octokit/types lacks, so once octokit ships one, TS2344 fires inside that gap
+ * file: the one diagnostic the graduate script acts on.
+ *
+ * A gap file imports nothing but this file, so no layer edge in architecture.yml hangs on which gap files
+ * exist, and a graduation cannot leave one stale.
+ */
+export type OctokitLacks<
+  G extends { readonly routes: readonly Exclude<G["routes"][number], keyof Endpoints>[] },
+> = G;
 
 /**
  * Routes are constrained to keyof Endpoints (octokit already ships them), so a typo or a not-yet-shipped

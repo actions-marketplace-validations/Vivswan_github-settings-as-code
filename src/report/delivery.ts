@@ -20,14 +20,19 @@ import { revealPrivate } from "../private-open.js";
 import { describeProblem } from "../problem.js";
 import type { SectionKey, SettingsFile } from "../schema.js";
 import { type ArtifactUploader, deliverArtifactReport } from "./artifact-report.js";
-import { composeReport } from "./composer.js";
+import { composeReport, composeReportWithin, type ReportInput } from "./composer.js";
 import {
   deliverIssueReport,
+  ISSUE_BODY_LIMIT,
   type IssueReportMode,
   injectMarkerLabel,
   type LandedWrites,
   MARKER_LABEL,
+  mayHoldMarkerLabel,
 } from "./issue-report.js";
+
+/** The channels, in the words of the `private-report` input; the type below says what each delivers. */
+export const PRIVATE_REPORT_CHANNELS = ["none", "issue", "issue-on-failure", "artifact"] as const;
 
 /**
  * A report reaches only a redacted target proven private or internal (flows/deliver.ts decides).
@@ -37,8 +42,6 @@ import {
  * `issue-on-failure`  -> the same issue, created only when the run needs attention; recovery closes it with the healthy report
  * `artifact`          -> the delivered reports as one age-encrypted artifact, for readers with the key but no GitHub access
  */
-export const PRIVATE_REPORT_CHANNELS = ["none", "issue", "issue-on-failure", "artifact"] as const;
-
 export type PrivateReportChannel = (typeof PRIVATE_REPORT_CHANNELS)[number];
 
 export type IssueChannel = Extract<PrivateReportChannel, "issue" | "issue-on-failure">;
@@ -48,8 +51,8 @@ export function isIssueChannel(channel: PrivateReportChannel): channel is IssueC
 }
 
 /**
- * A section row as every mode closes it: the key and status are closed values, the detail lines are live, and an
- * apply or check row carries the HTTP code of its failure or skip.
+ * A section row as every mode closes it: the key and status are closed values, the detail lines are live, and a
+ * row carries the HTTP code of the denial behind its failure or skip.
  */
 export interface ClosedOutcome {
   key: SectionKey;
@@ -77,17 +80,22 @@ export interface RedactedDetail extends TargetDetail {
 export interface ReportRunMeta {
   /** The admin repository the workflow ran in (GITHUB_REPOSITORY / selfSlug). */
   adminRepo: string;
+
   /** Link to the workflow run (may be empty on local runs). */
   runUrl: string;
+
+  /** The run's mode, as the report's header states it. */
   mode: string;
+
   /** ISO timestamp captured once at the run's start, passed in (never Date.now here). */
   timestamp: string;
 }
 
 /**
- * `on` is false when the channel is off or the target is not redacted. The notice is returned rather than emitted, so
- * the caller can route it through the target's capturing sink. An injected document is a new document, so it earns
- * its brand where every document does: through validateSettingsDoc, the brand's one mint.
+ * `on` is what the target's channel answered (ReportChannel.declaresMarker): false when no issue channel reports on
+ * the target, or when the target holds no marker label to keep. The notice is returned rather than emitted, so the
+ * caller can route it through the target's capturing sink. An injected document is a new document, so it earns its
+ * brand where every document does: through validateSettingsDoc, the brand's one mint.
  */
 export function applyMarkerInjection(
   settings: ValidatedSettings,
@@ -147,10 +155,14 @@ export interface RunConclusion {
 interface ReportTarget {
   /** The owner/name pair the issue channel posts into; null when the slug did not parse. */
   repo: RepoRef | null;
+
   /** The public placeholder, the only name a delivery warning may carry. */
   display: string;
+
   /** The target's own conclusion; an exit of 1 opens the report issue, 0 closes it. */
   conclusion: RunConclusion;
+
+  /** The sealed end state the report opens in full. */
   detail: Private<RedactedDetail>;
 }
 
@@ -159,7 +171,16 @@ interface ReportTarget {
  * content) and never changes any target's result.
  */
 export interface ReportChannel {
+  /**
+   * Whether the target's settings must declare the marker label (applyMarkerInjection), asked before the target's
+   * work. Only the issue channel has a label to keep, and it says no for a target it reads as holding none.
+   */
+  declaresMarker(repo: RepoRef | null): Promise<boolean>;
+
+  /** Delivers one target's report once the target's work is done. */
   deliver(target: ReportTarget): Promise<void>;
+
+  /** Ends the run's deliveries; a channel that gathers its reports sends them here. */
   flush(): Promise<void>;
 }
 
@@ -193,9 +214,9 @@ export function openReportChannel(
 }
 
 /** The seal opens in full here: the readers are the target repository's own, or hold the artifact's decryption key. */
-function composeTargetReport(meta: ReportRunMeta, target: ReportTarget): string {
+function reportOf(meta: ReportRunMeta, target: ReportTarget): ReportInput {
   const { slug, outcomes, transcript } = revealPrivate(target.detail);
-  return composeReport({
+  return {
     target: slug,
     adminRepo: meta.adminRepo,
     runUrl: meta.runUrl,
@@ -204,7 +225,7 @@ function composeTargetReport(meta: ReportRunMeta, target: ReportTarget): string 
     timestamp: meta.timestamp,
     outcomes: outcomes.map((o) => ({ key: o.key, status: o.status, detail: o.detail })),
     transcript,
-  });
+  };
 }
 
 function issueChannel(
@@ -214,6 +235,8 @@ function issueChannel(
   io: Io,
 ): ReportChannel {
   return {
+    // An unparseable slug names no repository to read, and no settings are applied to it either.
+    declaresMarker: async (repo) => repo !== null && (await mayHoldMarkerLabel(api, repo)),
     async deliver(target) {
       if (target.repo === null) {
         // The issue channel posts INTO the target repository, and an unparseable slug names none; the loss must not be silent.
@@ -223,7 +246,7 @@ function issueChannel(
         );
         return;
       }
-      const body = composeTargetReport(meta, target);
+      const body = composeReportWithin(reportOf(meta, target), ISSUE_BODY_LIMIT);
       const delivery = await deliverIssueReport(
         api,
         target.repo,
@@ -270,8 +293,9 @@ function artifactChannel(
 ): ReportChannel {
   const reports: string[] = [];
   return {
+    declaresMarker: async () => false,
     async deliver(target) {
-      reports.push(`<!-- ${target.display} -->\n\n${composeTargetReport(meta, target)}`);
+      reports.push(`<!-- ${target.display} -->\n\n${composeReport(reportOf(meta, target))}`);
     },
     async flush() {
       if (reports.length === 0) {

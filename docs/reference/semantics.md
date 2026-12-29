@@ -13,35 +13,53 @@ Three writes carry the whole object, the ruleset PUT, the environment PUT, and t
 
 Check reports each one as drift naming the key (`bypass_actors`, `conditions.ref_name.exclude`, `reviewers`, `required_status_checks`).
 
-For a ruleset or an environment, apply refuses that write: the entry fails with the same line and nothing of it is written, until the file says which is meant.
+For a ruleset or an environment, apply refuses that write: the entry fails with the same line and nothing of it is written, until the file says which is meant. The section stops at that entry: the operations its plan still held are never sent, the run lists each as `not attempted` under a warning that counts them, and the other sections still run.
 
 Declare the key to keep the value, or declare it empty (`bypass_actors: []`, `reviewers: []`, `deployment_branch_policy: null`) to remove it on purpose. Empty values (an empty list, a zero, false, null) never count.
 A ruleset's `target` and `enforcement` never count either: an entry without them is parsed with `branch` and `active`, so a live value under either key is compared, not reported as omitted.
 
-The sweep stops where the settings schema stops naming keys, inside `rules[].parameters` and a bypass actor's own fields, because there it cannot tell a default GitHub filled from a value the file left out.
-A live `require_code_owner_review: true` beside a declared `pull_request` rule reads clean, and the PUT resets it.
+In a ruleset the sweep stops inside a rule (its `parameters` included) and inside a bypass actor: each is a mapping that passes unknown keys through. A live `require_code_owner_review: true` beside a declared `pull_request` rule reads clean, and the PUT resets it.
 
-Apply is convergent: re-running preserves the declared state (some sections diff first and skip converged writes, others send idempotent full-payload writes), and a check right after an apply reports clean.
+Apply is convergent: re-running preserves the declared state (some sections diff first and skip converged writes, others send idempotent full-payload writes), and a check right after an apply reports clean wherever that apply reached the declared state.
+
+Three examples of a declared state no operation of the plan reaches: a `workflows` entry whose file does not exist (`so apply skips it`), a `pull_request_creation_cap` where the cap endpoint answers 405 (`apply cannot set it`), and a `pages` section with neither `build_type` nor `source` and no live site (`so apply changes nothing`). Apply prints the line as a note, the next check as drift.
 
 ## What the parse refuses
 
-Anything the settings file alone proves wrong is refused when the file is parsed, before any section reads or writes the repository, with an error naming the key and the fix. That covers a field GitHub reports but cannot set, a value outside its enum, two keys that contradict each other, and an unknown key inside a closed shape.
+Anything the settings file alone cheaply proves wrong is refused when the file is parsed, before any section reads or writes the repository, with an error naming the key and the fix. That covers a field GitHub reports but cannot set, a value outside its enum, two keys that contradict each other, and an unknown key inside a closed shape.
+
+GitHub's own validation is not rebuilt to refuse earlier. What only GitHub can judge, such as the regular-expression dialect of a secret scanning custom pattern, GitHub refuses at apply, and the failure names the key, the repository, and GitHub's reason.
 
 Under `private-repos: redact` the multi-repo flow reads and validates the shared `defaults-file` first when one is given, then resolves the visibility of every target but the workflow's own repository, before it reads any target's settings file. Then it reads each target's file: a remote target's from that repository, a `repos-dir` target's from the local directory. Those are the flow's own reads; no section has run for that target.
 
 The field GitHub reports but cannot set is the case that motivated the rule:
 
-| | `repository.has_downloads: false` in the file |
-| --- | --- |
-| Before | The GET reports `has_downloads`, the PATCH cannot set it, so every check saw drift and every apply re-sent it without converging. |
-| Now | The parse refuses the file with an error naming `repository.has_downloads` and telling you to remove the key. No section reads or writes the repository. |
+|        | `repository.has_downloads: false` in the file                                                                                                            |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Before | The GET reports `has_downloads`, the PATCH cannot set it, so every check saw drift and every apply re-sent it without converging.                        |
+| Now    | The parse refuses the file with an error naming `repository.has_downloads` and telling you to remove the key. No section reads or writes the repository. |
+
+Some passthrough entries name such a key in a note instead, until the next major refuses it there: an environment entry, one of its `deployment_branch_policies` patterns, a variable (`actions_variables`, `agents_variables`, an environment's `variables`), and an entry of `labels`, `milestones`, `rulesets`, `webhooks`, `autolinks`, or `deploy_keys`. The key still parses and rides the write, and the note, drawn from the declaration alone in check and in apply, says to remove it.
+
+On those six sections the note covers an entry's own keys, not one nested in a ruleset's rule or bypass actor or a webhook's `config`. It states what a declared value that differs from the live one costs. On `labels`, `milestones`, `rulesets`, and `webhooks` that is drift on every check and an update that every apply re-runs, and on `autolinks` and `deploy_keys` a delete and recreate on every apply.
+
+Four more mistakes that the file alone proves still parse today. Each draws a line naming the fix, until the next major refuses it:
+
+| Still parses                                                                                                             | What the run prints                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `repository.private` beside a `repository.visibility` that means the other value (`private: true`, `visibility: public`) | A note in check and in apply: `repository.private: true contradicts repository.visibility: "public"` |
+| `repository.security_and_analysis: null`                                                                                 | A note in check and in apply: `repository.security_and_analysis: null names no feature to turn off`  |
+| A top-level `_layering` outside its three values, in the document a check or an apply runs                               | A warning: `the directive is not read and the run goes on`                                           |
+| `_remove` on an entry of a list that is not keyed, where the entry's shape is open (a ruleset's `bypass_actors`)         | A warning: `it removes nothing and passes through as a field of the entry`                           |
+
+The [layering guide](../operate/layering.md#four-knobs) says where each of the two directives belongs.
 
 An unknown key has two fates, decided by the shape it sits in:
 
-| Shape | Unknown key | What you see |
-| --- | --- | --- |
-| Closed: the write carries only the fields the shape names, so an extra key has nowhere to go | refused at parse | the error names the key and the shape it sits in |
-| Open passthrough: extra fields ride into the write verbatim, so a field GitHub ships tomorrow works today | kept and sent | on the sections that already print it, a check-time note when GitHub does not echo the key: if GitHub ignores it, every apply re-sends it without converging |
+| Shape                                                                                                     | Unknown key      | What you see                                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Closed: the write carries only the fields the shape names, so an extra key has nowhere to go              | refused at parse | the error names the key and the shape it sits in                                                                                                                                                                                                                                                        |
+| Open passthrough: extra fields ride into the write verbatim, so a field GitHub ships tomorrow works today | kept and sent    | on the sections that already print it, a check-time note when GitHub does not echo the key: if GitHub ignores it, every apply re-sends it without converging (a `deployment_branch_policies` pattern aside: its key rides a create call alone, so the pattern is unaffected and no check reports drift) |
 
 The [forward compatibility page](forward-compatibility.md#the-closed-sections) lists which sections and nested shapes are closed.
 
@@ -61,6 +79,8 @@ Within the six sections built on the list-section factory (`labels`, `milestones
 
 A `null` in the settings file is a declared value: the EMPTY or OFF state on GitHub (`pages: null` turns Pages off, `cname: null` removes the custom domain, `protection: null` strips a branch's protection). A key with no empty state refuses it at validation, naming the values that exist: `repository.enable_git_lfs has no empty state; write true or false`.
 
+`repository.security_and_analysis` has no empty state either, and its `null` still parses until the next major: it draws a note in check and in apply instead ([the table above](#what-the-parse-refuses)).
+
 A whole section takes `null` only where `null` is its off state (`pages`, `interaction_limits`).
 
 A file written by hand and a file `mode: render` folded mean the same thing by it. The [layering guide](../operate/layering.md) covers how a higher layer's `null` wins and how `_remove` drops a keyed entry instead.
@@ -73,7 +93,7 @@ Rate limits (429 and secondary limits) and transient 5xx or network failures are
 
 ## The preflight barrier
 
-Before the barrier, and in every mode, document validation runs every check that reads only the settings file: the section shapes, unknown keys, two entries naming one resource, a malformed deploy key. A settings-file mistake fails the run before any section runs, with the collected issues listed by path, so nothing is written.
+Before the barrier, and in every mode, document validation runs every check that reads only the settings file: the section shapes, unknown keys, two entries naming one resource, a malformed deploy key. A mistake those checks find fails the run before any section runs, with the collected issues listed by path, so nothing is written.
 
 A section's shape reports every mistake it finds in that one run, like a compiler: its cross-field rules (a contradictory pair, a key that belongs elsewhere) are judged even when a sibling value already failed its type.
 A rule meeting such a raw sibling reports what it can and passes over what it cannot read; the sibling's own type issue is the report there.

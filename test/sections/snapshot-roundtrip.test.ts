@@ -1,13 +1,13 @@
 /**
  * Every section with a snapshot(), enrolled in the round-trip proof over the e2e mock's own
  * handlers: the seeded live state reads back as exactly the expected value and notes, and
- * planning that value against the same state converges. One row file per section under
- * ./snapshot-rows/<key>.ts, loaded by section key off the registry, so a section that gains
- * snapshot() without a row fails by name and a row for a section without one fails too.
+ * planning that value against the same state converges. One row per section, a FAMILY_ROWS
+ * entry or ./<key>/snapshot-row.ts, loaded by section key off the registry, so a section that
+ * gains snapshot() without a row fails by name and a row for a section without one fails too.
  */
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { ok } from "neverthrow";
 import type { GitHubClient } from "../../src/github/api.js";
@@ -21,27 +21,22 @@ import { SECTIONS } from "../../src/sections/registry.js";
 import { webhooksSection } from "../../src/sections/webhooks/index.js";
 import { registryFake } from "./fragment-fake.js";
 import { failureOf, REPO, unwrap } from "./section-run.js";
-import { proveSnapshotRoundTrip, type Row, type SnapshotSection } from "./snapshot-roundtrip.js";
-import { STAMPS } from "./snapshot-rows/families.js";
-
-const ROWS_DIR = join(import.meta.dir, "snapshot-rows");
-
-/** The row file of one section; a missing file rejects naming the key. */
-async function loadRow(key: string): Promise<{ row: Row }> {
-  return import(`./snapshot-rows/${key}.ts`) as Promise<{ row: Row }>;
-}
+import { proveSnapshotRoundTrip, type SnapshotSection } from "./snapshot-roundtrip.js";
+import { FAMILY_ROWS, loadRow, STAMPS } from "./snapshot-row-families.js";
 
 describe("snapshot round trip", () => {
   const declaring = SECTIONS.filter((section) => section.snapshot !== undefined).map(
     (section) => section.key,
   );
 
-  test("every row file names a section that declares snapshot()", () => {
-    // The other direction (a declaring section without a row file) fails the import below by name.
-    const files = readdirSync(ROWS_DIR)
-      .filter((file) => file.endsWith(".ts") && file !== "families.ts")
-      .map((file) => file.slice(0, -".ts".length));
-    expect(files.filter((key) => !declaring.includes(key as SectionKey))).toEqual([]);
+  test("the FAMILY_ROWS keys plus the directories holding a snapshot-row.ts are exactly the sections declaring snapshot()", () => {
+    // Walks the mirror's directories rather than the registry, so a row in a directory no section owns fails too,
+    // and a section rowed both ways shows up twice.
+    const withFile = readdirSync(import.meta.dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .filter((name) => existsSync(join(import.meta.dir, name, "snapshot-row.ts")));
+    expect([...Object.keys(FAMILY_ROWS), ...withFile].sort()).toEqual([...declaring].sort());
   });
 
   test.each(declaring)(
@@ -165,6 +160,7 @@ describe("snapshot round trip", () => {
           method === "GET" && path === "/repos/o/r/interaction-limits/pulls/creation-cap"
             ? Promise.resolve({ data: body })
             : fake.tryRequest(method, path, payload, options),
+        tryList: (path, options) => fake.tryList(path, options),
         tryGraphql: (op, variables, slug) => fake.tryGraphql(op, variables, slug),
       };
       expect(
@@ -185,13 +181,21 @@ describe("snapshot round trip", () => {
     const fake = registryFake({});
     const api: GitHubClient = {
       tryRequest: (method, path, payload, options) =>
-        method === "GET" && path.startsWith("/repos/o/r/hooks?")
+        fake.tryRequest(method, path, payload, options),
+      tryList: (path, options) =>
+        path.startsWith("/repos/o/r/hooks")
           ? Promise.resolve({
               data: [
-                { id: 7, name: "web", config: { url: "https://ci.example.com/hook", secret: 123 } },
+                [
+                  {
+                    id: 7,
+                    name: "web",
+                    config: { url: "https://ci.example.com/hook", secret: 123 },
+                  },
+                ],
               ],
             })
-          : fake.tryRequest(method, path, payload, options),
+          : fake.tryList(path, options),
       tryGraphql: (op, variables, slug) => fake.tryGraphql(op, variables, slug),
     };
     expect(

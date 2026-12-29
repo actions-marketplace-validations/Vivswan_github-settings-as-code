@@ -2,6 +2,7 @@
  * The collaborators fuzz generator fragment and the pending-invitation live-state seeder.
  */
 
+import { INVITATION_ROLES } from "../../../src/generated/spec-roles.js";
 import { CollaboratorConfig } from "../../../src/sections/collaborators/schema.js";
 import { DEFAULT_ROLE, roleForPermission } from "../../../src/sections/shared/roles.js";
 import {
@@ -10,8 +11,8 @@ import {
   type Json,
   maybeWrapUndeclared,
   uniqueBy,
-} from "../../e2e/gen-support.js";
-import type { Rng } from "../../e2e/prng.js";
+} from "../../e2e/generators/gen-support.js";
+import type { Rng } from "../../e2e/generators/prng.js";
 
 const genCollaborator = generatorFromSlice(CollaboratorConfig, {
   fields: {
@@ -46,9 +47,7 @@ export function genInvitationsState(rng: Rng, declared: Json[]): Json[] {
     const kind = rng.pick(["matching", "mismatched", "expired"] as const);
     const invitation: Json = { invitee: { login: entry.username }, permissions: wantRole };
     if (kind === "mismatched") {
-      invitation.permissions = rng.pick(
-        ["read", "write", "maintain", "triage", "admin"].filter((role) => role !== wantRole),
-      );
+      invitation.permissions = rng.pick([...INVITATION_ROLES].filter((role) => role !== wantRole));
     } else if (kind === "expired") {
       invitation.expired = true;
     }

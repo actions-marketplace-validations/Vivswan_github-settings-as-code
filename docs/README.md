@@ -8,27 +8,27 @@ The documentation for GitHub Settings as Code, in five groups. Start here if the
 
 ## Pick by goal
 
-| Goal | Read |
-|---|---|
-| Get one repository under management | [start/getting-started.md](start/getting-started.md) |
-| Replace the Probot Settings app | [start/migrating-from-probot.md](start/migrating-from-probot.md) |
-| Copy a settings.yml shape | [start/examples.md](start/examples.md) |
-| Look up what a section manages and deletes | [reference/sections.md](reference/sections.md) |
-| Look up every call a section makes, and what has no API | [reference/coverage.md](reference/coverage.md) |
-| Look up an input or output | [reference/inputs.md](reference/inputs.md) |
-| Scope the token | [reference/permissions.md](reference/permissions.md) |
-| Predict what an apply or a check will do | [reference/semantics.md](reference/semantics.md) |
-| See how the action works, module by module | [reference/architecture.md](reference/architecture.md) |
-| Use the engine from your own code | [reference/library.md](reference/library.md) |
-| Run check, apply, or validate from a terminal | [start/cli.md](start/cli.md) |
-| Detect drift on a schedule | [operate/check-mode.md](operate/check-mode.md) |
-| Write a repository's live settings to a file | [operate/snapshot.md](operate/snapshot.md) |
-| Fold several settings files into one | [operate/layering.md](operate/layering.md) |
-| Manage a fleet from one repository | [operate/multi-repo.md](operate/multi-repo.md) |
-| Keep private targets out of public logs | [operate/private-repositories.md](operate/private-repositories.md) |
-| Read a failing run | [operate/troubleshooting.md](operate/troubleshooting.md) |
-| Adapt a complete platform-team workflow | [playbooks/README.md](playbooks/README.md) |
-| Move to a new major version | [upgrading/README.md](upgrading/README.md) |
+| Goal                                                    | Read                                                               |
+| ------------------------------------------------------- | ------------------------------------------------------------------ |
+| Get one repository under management                     | [start/getting-started.md](start/getting-started.md)               |
+| Replace the Probot Settings app                         | [start/migrating-from-probot.md](start/migrating-from-probot.md)   |
+| Copy a settings.yml shape                               | [start/examples.md](start/examples.md)                             |
+| Look up what a section manages and deletes              | [reference/sections.md](reference/sections.md)                     |
+| Look up every call a section makes, and what has no API | [reference/coverage.md](reference/coverage.md)                     |
+| Look up an input or output                              | [reference/inputs.md](reference/inputs.md)                         |
+| Scope the token                                         | [reference/permissions.md](reference/permissions.md)               |
+| Predict what an apply or a check will do                | [reference/semantics.md](reference/semantics.md)                   |
+| See how the action works, module by module              | [reference/architecture.md](reference/architecture.md)             |
+| Use the engine from your own code                       | [reference/library.md](reference/library.md)                       |
+| Run check, apply, or validate from a terminal           | [start/cli.md](start/cli.md)                                       |
+| Detect drift on a schedule                              | [operate/check-mode.md](operate/check-mode.md)                     |
+| Write a repository's live settings to a file            | [operate/snapshot.md](operate/snapshot.md)                         |
+| Fold several settings files into one                    | [operate/layering.md](operate/layering.md)                         |
+| Manage a fleet from one repository                      | [operate/multi-repo.md](operate/multi-repo.md)                     |
+| Keep private targets out of public logs                 | [operate/private-repositories.md](operate/private-repositories.md) |
+| Read a failing run                                      | [operate/troubleshooting.md](operate/troubleshooting.md)           |
+| Adapt a complete platform-team workflow                 | [playbooks/README.md](playbooks/README.md)                         |
+| Move to a new major version                             | [upgrading/README.md](upgrading/README.md)                         |
 
 ## start: getting a repository under management
 
@@ -72,7 +72,7 @@ The [playbooks](playbooks/README.md) compose the pieces above into end-to-end se
 Generated regions carry the load-bearing facts. Each is rendered from its declarations or generator data by `bun run build:docs`, `bun run build:action-docs`, and `bun run build:inputs-table`, and `build:check` fails when a committed page drifts:
 
 - the [Sections](reference/sections.md) table and the `result` values on the inputs page;
-- the [Inputs](reference/inputs.md) table, which [action-docs](https://github.com/npalm/action-docs) renders from `action.yml`;
+- the [Inputs](reference/inputs.md) table, rendered from the input declarations in `src/flows/inputs.ts`;
 - the [Coverage](reference/coverage.md) tables and notes, the per-section detail behind the Sections table;
 - the defaults table and count in [undeclared policy](reference/undeclared-policy.md);
 - the grant sentence and gated-read bullets in [permissions](reference/permissions.md) and [check mode](operate/check-mode.md);
@@ -80,4 +80,10 @@ Generated regions carry the load-bearing facts. Each is rendered from its declar
 
 Contract tests pin the remaining authored claims in [forward compatibility](reference/forward-compatibility.md), [private repositories](operate/private-repositories.md), and [troubleshooting](operate/troubleshooting.md): the commands and enumerations that must not drift. The rest is walkthrough prose. When a walkthrough disagrees with a generated or pinned claim, the claim wins, so guides link to the claims rather than duplicating their exact wording.
 
-The settings examples in these pages are validated in CI against the real schema (`test/docs/guides.test.ts`): every fenced block tagged `yaml settings` must be a valid settings document, every block tagged `yaml layer` must validate as one layer of a merge (nulls stripped first, as the render step does), and a settings-shaped block without a tag fails the build. Every `mermaid` diagram must name real files and exported symbols and link the test that demonstrates it (`test/docs/diagrams.test.ts`). If you edit a guide, tag your example blocks.
+The settings examples in these pages are validated in CI against the real schema (`test/docs/guides.test.ts`), so if you edit a guide, tag your example blocks:
+
+- **`yaml settings`:** must be a valid settings document.
+- **`yaml layer`:** must validate as one layer of a merge (nulls stripped first, as the render step does).
+- **A settings-shaped block without a tag:** fails the build.
+
+Every `mermaid` diagram must name real files and exported symbols and link the test that demonstrates it (`test/docs/diagrams.test.ts`).

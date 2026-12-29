@@ -7,38 +7,54 @@
 import { err, ok, type Result } from "neverthrow";
 import type { z } from "zod";
 import type { ReplaceSweep } from "../../engine/diff.js";
+import { isPlainObject } from "../../plain-data.js";
 import type { UndeclaredPolicySection } from "../../schema.js";
 import type { UndeclaredPolicyList } from "../../types.js";
+import { isDotSegment } from "../contract/endpoints.js";
 import type { SectionFailure } from "../contract/errors.js";
-import { defaultUndeclaredPolicy, defOf, type SectionMeta } from "../contract/module.js";
+import { defaultUndeclaredPolicy, type SectionMeta } from "../contract/module.js";
 import type { SnapshotContext } from "../contract/plan.js";
-import { isMapping } from "./raw-values.js";
+import { type SchemaNode, schemaNode } from "./schema-node.js";
 
-/** The schema types the projection treats as leaves: the live value passes through verbatim. */
-const LEAF_TYPES: ReadonlySet<string> = new Set([
-  "string",
-  "number",
-  "int",
-  "boolean",
-  "enum",
-  "literal",
-  "unknown",
-  "null",
-]);
+type ObjectNode = Extract<SchemaNode, { readonly kind: "object" }>;
 
 /**
  * A live value projected onto a schema slice, so server-assigned fields fall away without a hand
  * list per section. A nested `null` the slice cannot hold is GitHub's "no value" (a not-configured
  * setup's runner_type) and its key is omitted; a value the slice rejects at the root stays, so the
  * engine's validation names a body outside the shape instead of the section vanishing. A
- * passthrough slice (a catchall other than never) keeps every live key by design, so a section on
- * one names the keys it reads back itself. The casts are the boundary the engine validates behind.
+ * z.looseObject slice keeps every live key by design, so a section on one names the keys it reads
+ * back itself, and an open() slice keeps the declared ones alone. The casts are the boundary the
+ * engine validates behind.
  */
 export function projectOntoSchema<T>(schema: z.ZodType<T>, live: unknown): T {
   if (live === null && !schema.safeParse(null).success) {
     return live as T;
   }
   return project(schema, live) as T;
+}
+
+/**
+ * A mapping projected onto an object node: each declared key recursively, dropped when it projects to nothing, and
+ * under a z.looseObject node every other live key as it came; an open() node keeps the declared ones alone.
+ */
+function projectObject(node: ObjectNode, live: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(node.shape)) {
+    const projected = project(child, live[key]);
+    if (projected !== undefined) {
+      out[key] = projected;
+    }
+  }
+  if (node.openness !== "open") {
+    return out;
+  }
+  for (const [key, value] of Object.entries(live)) {
+    if (!(key in node.shape) && value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
 }
 
 function project(schema: z.ZodType, live: unknown): unknown {
@@ -48,64 +64,32 @@ function project(schema: z.ZodType, live: unknown): unknown {
   if (live === null) {
     return schema.safeParse(null).success ? null : undefined;
   }
-  const def = defOf(schema);
-  switch (def.type) {
-    case "optional":
-    case "nullable":
-    case "default":
-      return project(def.innerType as z.ZodType, live);
-    case "object": {
-      if (!isMapping(live)) {
-        return live;
-      }
-      const shape = def.shape ?? {};
-      const out: Record<string, unknown> = {};
-      for (const [key, child] of Object.entries(shape)) {
-        const projected = project(child, live[key]);
-        if (projected !== undefined) {
-          out[key] = projected;
-        }
-      }
-      // A catchall other than never is a passthrough object: its extra keys are declarable.
-      if (def.catchall !== undefined && defOf(def.catchall).type !== "never") {
-        for (const [key, value] of Object.entries(live)) {
-          if (!(key in shape) && value !== undefined) {
-            out[key] = value;
-          }
-        }
-      }
-      return out;
-    }
+  const node = schemaNode(schema);
+  switch (node.kind) {
+    case "wrapper":
+      return project(node.inner, live);
+    case "object":
+      return isPlainObject(live) ? projectObject(node, live) : live;
     case "array":
-      return Array.isArray(live)
-        ? live.map((item) => project(def.element as z.ZodType, item))
-        : live;
+      return Array.isArray(live) ? live.map((item) => project(node.element, item)) : live;
     case "record":
-      return isMapping(live)
+      return isPlainObject(live)
         ? Object.fromEntries(
-            Object.entries(live).map(([key, value]) => [
-              key,
-              project(def.valueType as z.ZodType, value),
-            ]),
+            Object.entries(live).map(([key, value]) => [key, project(node.value, value)]),
           )
         : live;
     case "union": {
-      const option = (def.options ?? []).find((candidate) => candidate.safeParse(live).success);
+      const option = node.options.find((candidate) => candidate.safeParse(live).success);
       return option === undefined ? live : project(option, live);
     }
-    default:
-      if (!LEAF_TYPES.has(def.type)) {
-        throw new Error(
-          `BUG: projectOntoSchema(): unhandled schema type "${def.type}" - teach the projection its walk before authoring it in a section slice`,
-        );
-      }
+    case "leaf":
       return live;
   }
 }
 
 /**
  * What a replace-write comparison's omission sweep needs to know about a slice: the dotted paths where it stops
- * typing keys (a record, an unknown, or an object with a catchall, a list item spelled `[]`: `rules[].parameters`,
+ * typing keys (a record, an unknown, or a z.looseObject, a list item spelled `[]`: a ruleset's `rules[]` and
  * `bypass_actors[]`), which the sweep skips while the typed list key itself still counts, and the paths that accept
  * `null`, whose clearing spelling is `null`.
  */
@@ -122,39 +106,39 @@ function collectSweep(
   passthrough: string[],
   nullable: string[],
 ): void {
-  const def = defOf(schema);
-  switch (def.type) {
-    case "optional":
-    case "default":
-      collectSweep(def.innerType as z.ZodType, path, passthrough, nullable);
-      return;
-    case "nullable":
-      nullable.push(path);
-      collectSweep(def.innerType as z.ZodType, path, passthrough, nullable);
+  const node = schemaNode(schema);
+  switch (node.kind) {
+    case "wrapper":
+      if (node.wrap === "nullable") {
+        nullable.push(path);
+      }
+      collectSweep(node.inner, path, passthrough, nullable);
       return;
     case "array":
-      collectSweep(def.element as z.ZodType, `${path}[]`, passthrough, nullable);
+      collectSweep(node.element, `${path}[]`, passthrough, nullable);
       return;
     case "union":
-      for (const option of def.options ?? []) {
+      for (const option of node.options) {
         collectSweep(option, path, passthrough, nullable);
       }
       return;
     case "object": {
-      if (def.catchall !== undefined && defOf(def.catchall).type !== "never") {
+      if (node.openness === "open") {
         passthrough.push(path);
         return;
       }
-      for (const [key, child] of Object.entries(def.shape ?? {})) {
+      for (const [key, child] of Object.entries(node.shape)) {
         collectSweep(child, path === "" ? key : `${path}.${key}`, passthrough, nullable);
       }
       return;
     }
     case "record":
-    case "unknown":
       passthrough.push(path);
       return;
-    default:
+    case "leaf":
+      if (node.type === "unknown") {
+        passthrough.push(path);
+      }
       return;
   }
 }
@@ -166,6 +150,20 @@ function collectSweep(
  */
 export function leftOutOfSnapshot(label: string, reason: string): string {
   return `${label}: left out of the snapshot - ${reason}`;
+}
+
+/**
+ * The left-out note when one of `names` is "." or "..", else null. Such a live item is judged where it is read,
+ * ahead of any request by its name: no path can address it and the section's schema refuses the name, so an
+ * emitted entry would fail the snapshot's own validation.
+ */
+export function dotSegmentNote(label: string, names: readonly string[]): string | null {
+  return names.some(isDotSegment)
+    ? leftOutOfSnapshot(
+        label,
+        'a name of "." or ".." cannot be a URL path segment, so the settings file cannot declare it; rename or delete it on GitHub, since apply refuses the section whenever it would have to delete the item',
+      )
+    : null;
 }
 
 /**

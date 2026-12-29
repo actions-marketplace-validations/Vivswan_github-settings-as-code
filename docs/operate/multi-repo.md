@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: Vivswan/github-settings-as-code@v2 # x-release-please-major
+      - uses: Vivswan/github-settings-as-code@v3 # x-release-please-major
         with:
           token: ${{ secrets.FLEET_TOKEN }}
           repos-dir: .github/repos
@@ -53,21 +53,24 @@ The `sections` and `required-sections` inputs apply to all targets alike, and th
 
 Discovery takes six filter inputs that apply only to `repos: "*"`; setting any of them in another mode fails the run. Repositories a filter drops are reported in one aggregate notice per reason.
 
-- `visibility` keeps public, private, or internal repositories.
+- `visibility` keeps public, private, or internal repositories. `internal` is matched client-side, since only Enterprise has it.
 - `archived` defaults to `skip`, because settings writes fail on archived repositories; `archived: only` is mostly useful with `mode: check`.
 - `forks` includes, excludes, or keeps only forks.
-- `topics` keeps repositories carrying at least one listed topic, so a single marker topic can opt repositories in.
-- `exclude` takes wildcard patterns where `*` matches anything: a pattern containing `/` is matched against the full `owner/name`, any other against the name alone, case-insensitively.
-- `affiliation` selects which relationships to the token's user qualify: `owner` (the default), `collaborator`, or `organization_member`. The list replaces the default, so widening discovery beyond owned repositories takes `owner,collaborator`.
+- `topics` keeps repositories carrying at least one listed topic, so a single marker topic can opt repositories in. It is unrelated to the `topics` settings section.
+- `exclude` takes glob patterns, matched case-insensitively: a pattern containing `/` against the full `owner/name`, any other against the name alone.
+  - `*` matches any run of characters, `?` one character, `[abc]` one of a set, `[!abc]` or `[^abc]` one outside it.
+  - One leading `!` negates the pattern, so `!svc-*` drops everything except the services.
+  - Beyond those operators a pattern holds only name characters (letters, digits, `.`, `-`, `_`), at most one `/` with a non-empty glob on each side, and no side that is just `.` or `..`. Anything else (a leading `./`, a run of stars, a brace, a parenthesis, a backslash, a quote, a second `/`, a class holding `*`) fails the run before discovery starts, naming the fix, as does a class like `[z-a]`. The matcher is [picomatch](https://github.com/micromatch/picomatch), confined to that grammar.
+- `affiliation` selects which relationships to the token's user qualify, passed to GitHub's `/user/repos` listing: `owner` (the default), `collaborator`, or `organization_member`. The list replaces the default, so widening discovery beyond owned repositories takes `owner,collaborator`.
 
 ## Fallback for repositories without a settings file
 
 `defaults-file` names a YAML settings document that stands in for a target's missing settings file. It is a fallback, not a layer: nothing is merged, and a target that has a file never sees the defaults.
 
-| Target | What the run applies |
-|---|---|
-| has `.github/settings.yml` (or a repos-dir file) | that file, as written; the defaults are ignored |
-| proven to have no settings file | the defaults document, whole |
+| Target                                                                                    | What the run applies                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| has `.github/settings.yml` (or a repos-dir file)                                          | that file, as written; the defaults are ignored                                                                                                                                                                          |
+| proven to have no settings file                                                           | the defaults document, whole                                                                                                                                                                                             |
 | file unreadable (the token lacks Contents: read, or the default branch has no commit yet) | nothing; the target fails, naming the missing Contents: read grant when the file read itself is denied, or both causes when the file read returns 404 and the default branch ref read is then denied or not found either |
 
 Absence is proven, not assumed: after the file read returns 404 the run reads the default branch ref, which needs Contents: read and succeeds whether or not the file exists. A target applied from the defaults prints this notice in check mode and apply mode alike:
